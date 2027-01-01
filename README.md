@@ -24,6 +24,18 @@
 - **桌面客户端（Electron）**：主进程内置 mysql2 直连 MySQL（进程内 IPC，零桥接器）；原生菜单「打开 SQL 文件 / 导出当前 SQL」走系统对话框，界面内所有下载统一落系统保存对话框；窗口尺寸 / 位置记忆（含多显示器可见性校正）；外链走系统浏览器；错误日志落 `userData/logs`（超 2MB 自动轮换，菜单可直达）；内置自动更新（electron-updater，默认 GitHub Releases 源，`MWS_UPDATE_URL` 可接自建静态源）；全程安全沙箱（contextIsolation + sandbox，渲染进程零 Node 能力，IPC 白名单）并自动补齐 AI 端点 CORS
 - **三形态**：Web 模式开箱即用；`npm run build:ext` 打包 Chrome 插件（MV3，数据存 `chrome.storage.local`）；`npm run dist:mac` / `dist:win` / `dist:linux` 打包桌面安装包
 
+### 环境、监控与 AI
+
+- 在连接设置中选择开发、测试或生产环境，生产连接强制只读。旧连接需手动标记。
+- 点击连接旁的时钟图标查看会话、慢查询统计与慢日志。支持条件筛选、终止查询、断开会话和生成 AI 诊断草稿。
+- 按连接设置 AI 权限。在助手中使用 `/risk` 本地检查风险、`/plan` 获取执行计划、`/index` 准备索引建议。
+
+### 查询与数据编辑
+
+- `⌘/Ctrl + Enter` 执行选区或当前语句，`⌘/Ctrl + Shift + Enter` 执行整个脚本。查询标签页支持独立事务、停止查询和服务端分页。
+- 包含完整主键的单表结果可编辑、新增、复制、删除和粘贴。预览后按批次保存至 InnoDB，原值冲突时回滚。详见[使用手册](docs/usage.md)。
+- Web 和插件使用新版桥接协议。升级时请同步更新前端和桥接器，并重启桥接进程。
+
 ## 产品截图
 
 ![主界面总览](docs/images/screenshot_01.jpeg)
@@ -93,6 +105,12 @@ npm run dist:linux    # 打包 Linux AppImage + deb（x64）
 
 安装包输出到 `release/`，双击即用，**无需 Node 环境与任何桥接器**（主进程 mysql2 直连）。未签名安装包首次打开需手动放行（mac 右键打开 / win SmartScreen「仍要运行」）；正式分发签名 / 公证用 `npm run dist:mac:signed`（需 Apple 开发者账号三件套环境变量），Windows 设 `CSC_LINK` 环境变量后 `dist:win` 自动签名。详见 [使用手册 · 桌面客户端模式](docs/usage.md#12-桌面客户端模式)。
 
+## 运行测试
+
+`npm test` 执行回归测试，不需要数据库。桌面打包流程会先执行这组测试。
+
+在专用的本地 MySQL 测试实例上可额外运行 `MWS_TEST_SOCKET=/path/to/mysql.sock npm run test:mysql`。该测试使用本地 root 套接字连接，创建随机测试库并在结束时删除它。用例会中断自己创建的测试线程以验证重连与取消。
+
 ## 架构概览
 
 ```mermaid
@@ -113,7 +131,7 @@ flowchart LR
 
 - 浏览器端：React 18 + Zustand 4 + CodeMirror 6 + Vite 5，状态持久化到 `localStorage`（插件模式为 `chrome.storage.local`）
 - 桥接器：核心实现抽离在 `bridge/bridge-core.mjs`，两个入口共用 —— Web 模式经 Vite 插件挂在 dev server 上；插件模式经 `npm run bridge` 以独立进程运行（默认端口 5189）。收到 `{id, op, args}` JSON 后用 `mysql2` 执行，再以 `{id, ok, data}` 回传
-- 协议只有三个 op：`connect` / `query` / `close`
+- 桥接协议 v3 支持 `connect` / `query` / `cancel` / `saveRows` / `close`
 
 **桌面形态**下数据通路更短：Electron 主进程即 Node 环境，`electron/mysql-service.mjs` 复用同一套 `bridge-core.mjs`，渲染层经 `IpcAdapter` 走进程内 IPC，**不再经过任何 WebSocket 桥**：
 

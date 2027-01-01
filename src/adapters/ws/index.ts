@@ -1,6 +1,6 @@
 /* 真实 MySQL 适配器：经内嵌 Vite 桥接器连接（SQL 由桥接端 mysql2 执行，WS 传 JSON） */
 
-import type { ColumnMeta, ConnectionConfig, DriverAdapter, ExecResult, IndexMeta, TableMeta } from '../../core/types'
+import type { ColumnMeta, RowBatch, ConnectionConfig, DriverAdapter, ExecResult, IndexMeta, TableMeta } from '../../core/types'
 import { defaultBridgeUrl } from '../../core/storage'
 import { useStore } from '../../core/store'
 import { MysqlClient } from './client'
@@ -8,28 +8,20 @@ import { MysqlClient } from './client'
 /** 标识符加反引号并转义 */
 const qi = (s: string) => '`' + s.replace(/`/g, '``') + '`'
 
-/** 会话级断开的错误特征（WS 会话关闭 / 桥接端 mysql2 连接被销毁后 conn 为空） */
-/* 会话/连接失效：触发自愈（重连后重试原查询）。
-   「尚未连接数据库」= 桥接侧连接已丢；read ETIMEDOUT / ECONNRESET / EPIPE /
-   PROTOCOL_CONNECTION_LOST = 空闲后底层 MySQL 连接被服务器/NAT 掐断的半开连接 */
-const SESSION_LOST = /尚未连接数据库|会话已断开|桥接会话未就绪|read ETIMEDOUT|ECONNRESET|EPIPE|PROTOCOL_CONNECTION_LOST|connection lost/i
-
 export class WsAdapter implements DriverAdapter {
   kind = 'ws' as const
   private cfg: ConnectionConfig
   private client = new MysqlClient()
-  private currentSchema: string | undefined
   /** 单会话串行队列：避免同一连接上命令交错 */
   private chain: Promise<unknown> = Promise.resolve()
 
-  constructor(cfg: ConnectionConfig) {
+  constructor(cfg: ConnectionConfig, onLost?: () => void) {
     this.cfg = cfg
-    this.currentSchema = cfg.database
     /* 会话意外断开（桥接器重启 / 网络中断）：立即把运行时状态标回 disconnected，
        让后续 ensureConnected 走真正的重连，而不是带着「已连接」的旧状态直接执行 */
-    this.client.setOnUnexpectedClose(() => {
+    this.client.setOnUnexpectedClose(onLost ?? (() => {
       useStore.getState().setRuntime(cfg.id, { status: 'disconnected', error: '与桥接器的会话已断开，执行时将自动重连' })
-    })
+    }))
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -49,10 +41,8 @@ export class WsAdapter implements DriverAdapter {
         user: this.cfg.user ?? 'root',
         password: this.cfg.password ?? '',
         database: this.cfg.database,
+        environment: this.cfg.environment, readOnly: this.cfg.readOnly,
       })
-      /* 重连会新建服务端连接，默认库回到 cfg.database：同步本地缓存，
-         避免旧会话遗留的 currentSchema 让后续 execute 误判「无需 USE」 */
-      this.currentSchema = this.cfg.database
       return { serverVersion }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
@@ -72,40 +62,14 @@ export class WsAdapter implements DriverAdapter {
     return Promise.resolve()
   }
 
-  async execute(sql: string, schema?: string): Promise<ExecResult> {
-    return this.enqueue(async () => {
-      try {
-        return await this.execInner(sql, schema)
-      } catch (e) {
-        const err = e as { code?: number | string; message?: string }
-        const msg = err?.message ?? ''
-        /* 自愈一：会话级断开（桥接器重启 / 服务端 mysql2 连接致命错误后被清空，
-           WS 未关闭时不会触发 onclose，前端无从感知）。自动重连一次并重试 */
-        if (SESSION_LOST.test(msg)) {
-          await this.connect()
-          return this.execInner(sql, schema)
-        }
-        /* 自愈二：服务端默认库与本地 currentSchema 缓存不一致时，缓存相等会导致
-           USE 被跳过而报 1046。强制 USE 目标库后重试一次，保证「选了 Schema 就一定生效」 */
-        const noDb = err?.code === 1046 || /no database selected/i.test(msg)
-        if (noDb && schema) {
-          await this.client.query(`USE ${qi(schema)}`)
-          this.currentSchema = schema
-          return this.client.query(sql)
-        }
-        throw e
-      }
-    })
+  execute(sql: string, schema?: string, maxRows?: number): Promise<ExecResult> {
+    return this.enqueue(() => this.client.query(sql, schema, maxRows))
   }
 
-  private execInner(sql: string, schema?: string): Promise<ExecResult> {
-    if (schema && schema !== this.currentSchema) {
-      return this.client.query(`USE ${qi(schema)}`).then(() => {
-        this.currentSchema = schema
-        return this.client.query(sql)
-      })
-    }
-    return this.client.query(sql)
+  cancel() { return this.client.cancel() }
+
+  saveRows(batch: RowBatch): Promise<void> {
+    return this.enqueue(() => this.client.saveRows(batch))
   }
 
   async listSchemas(): Promise<string[]> {
@@ -192,7 +156,7 @@ export class WsAdapter implements DriverAdapter {
   async getIndexes(schema: string, table: string): Promise<IndexMeta[]> {
     const esc = (s: string) => s.replace(/'/g, "''")
     const r = await this.execute(
-      `SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, COLUMN_NAME, SEQ_IN_INDEX
+      `SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, COLLATION
        FROM information_schema.STATISTICS
        WHERE TABLE_SCHEMA = '${esc(schema)}' AND TABLE_NAME = '${esc(table)}'
          AND INDEX_NAME <> 'PRIMARY'
@@ -200,8 +164,10 @@ export class WsAdapter implements DriverAdapter {
     )
     const out: IndexMeta[] = []
     const byName = new Map<string, IndexMeta>()
+    // 混合函数索引不能只重建普通列，整条索引交给 SQL 编辑器处理。
+    const unsupported = new Set(r.rows.filter(row => row[3] == null || row[2] === 'SPATIAL').map(row => row[0]))
     for (const row of r.rows) {
-      if (row[3] == null) continue /* MySQL 8.0 函数索引行 COLUMN_NAME 为 null，跳过 */
+      if (unsupported.has(row[0])) continue /* MySQL 8.0 函数索引行 COLUMN_NAME 为 null，跳过 */
       const name = String(row[0])
       let ix = byName.get(name)
       if (!ix) {
@@ -213,7 +179,7 @@ export class WsAdapter implements DriverAdapter {
         byName.set(name, ix)
         out.push(ix)
       }
-      ix.cols.push(String(row[3]))
+      ix.cols.push(String(row[3]) + (row[5] ? '(' + row[5] + ')' : '') + (row[6] === 'D' ? ' DESC' : ''))
     }
     return out
   }

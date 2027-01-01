@@ -17,6 +17,7 @@ import { tags } from '@lezer/highlight'
 export interface EditorHandle {
   focus(): void
   /** 当前选中文本（未选中返回 undefined） */
+  getCursor(): number
   getSelection(): string | undefined
   /** 光标处插入文本 */
   insertText(text: string): void
@@ -29,7 +30,7 @@ interface Props {
   /** 表名 → 列名[]，用于自动补全 */
   schemaHint?: Record<string, string[]>
   /** ⌘/Ctrl+Enter 触发 */
-  onRun?: () => void
+  onRun?: (all?: boolean) => void
   readOnly?: boolean
   placeholder?: string
 }
@@ -85,13 +86,14 @@ export const CodeMirrorEditor = forwardRef<EditorHandle, Props>(function CodeMir
         highlightSelectionMatches(),
         search({ top: true }),
         keymap.of([
+          { key: 'Mod-Shift-Enter', preventDefault: true, run: () => { cbs.current.onRun?.(true); return true } },
+          { key: 'Mod-Enter', preventDefault: true, run: () => { cbs.current.onRun?.(); return true } },
           ...closeBracketsKeymap,
           ...defaultKeymap,
           ...searchKeymap,
           ...historyKeymap,
           ...completionKeymap,
           indentWithTab,
-          { key: 'Mod-Enter', preventDefault: true, run: () => { cbs.current.onRun?.(); return true } },
         ]),
         schemaCpt.of(sql({ dialect: MySQL, upperCaseKeywords: true, schema: schemaHint ?? {} })),
         readOnlyCpt.of([
@@ -152,6 +154,7 @@ export const CodeMirrorEditor = forwardRef<EditorHandle, Props>(function CodeMir
 
   useImperativeHandle(ref, () => ({
     focus: () => view.current?.focus(),
+    getCursor: () => view.current?.state.selection.main.head ?? 0,
     getSelection: () => {
       const st = view.current?.state
       if (!st) return undefined

@@ -33,7 +33,7 @@ export function ConfirmExecModal() {
   return (
     <Modal
       title="确认执行 SQL"
-      sub={pending.schema ? `目标 Schema：${pending.schema}` : '将在当前连接上执行'}
+      sub={pending.target + ' / ' + (pending.schema || '未选择数据库')}
       width={560}
       onClose={() => decide('deny')}
       foot={

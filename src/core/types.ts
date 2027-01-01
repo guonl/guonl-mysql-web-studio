@@ -3,6 +3,9 @@
 export type ConnectionType = 'demo' | 'ws' | 'desktop'
 
 export interface ConnectionConfig {
+  environment?: 'development' | 'test' | 'production'
+  readOnly?: boolean
+  aiAccess?: 'assist' | 'read' | 'confirm'
   id: string
   name: string // 自定义命名
   type: ConnectionType // demo=内置演示库, ws=经 WebSocket 桥接的真实 MySQL, desktop=桌面客户端直连
@@ -27,6 +30,8 @@ export interface ConnRuntime {
 
 export interface ColumnMeta {
   name: string
+  /** 来源表的完整主键列名 */
+  primaryKey?: string[]
   /** 原始列名（SELECT id AS uid 时 orgName=id）；结果集编辑生成 UPDATE 必须用它 */
   orgName?: string
   type: string
@@ -62,7 +67,21 @@ export interface TableMeta {
   pk?: string[]
 }
 
+export interface RowBatch {
+  schema: string
+  table: string
+  rows: {
+    kind?: 'insert' | 'update' | 'delete'
+    keys: [string, unknown][]
+    changes: [string, unknown][]
+    original?: [string, unknown][]
+  }[]
+}
+
 export interface ExecResult {
+  transaction?: boolean
+  truncated?: boolean
+  database?: string
   columns: ColumnMeta[]
   rows: unknown[][]
   rowCount: number
@@ -87,7 +106,9 @@ export interface DriverAdapter {
   getSchemaColumns?(schema: string): Promise<Record<string, ColumnMeta[]>>
   getPK(schema: string, table: string): Promise<string[]>
   showCreateTable(schema: string, table: string): Promise<string>
-  execute(sql: string, schema?: string): Promise<ExecResult>
+  cancel?(): Promise<void>
+  saveRows?(batch: RowBatch): Promise<void>
+  execute(sql: string, schema?: string, maxRows?: number): Promise<ExecResult>
 }
 
 export interface ResultSet {
@@ -106,6 +127,7 @@ export interface ResultSet {
   kind: 'query' | 'notice' | 'error'
   notice?: string
   info?: string
+  page?: { source: string; offset: number; size: number; more: boolean }
   autoLimit?: number // 原语句未写 LIMIT 时执行器自动附加的行数上限
 }
 
@@ -141,6 +163,7 @@ export interface QueryTab {
   dirty: boolean
   results: ResultSet[]
   activeResultId?: string
+  transaction?: boolean
   running: boolean
   savedScriptId?: string
   savedScriptName?: string

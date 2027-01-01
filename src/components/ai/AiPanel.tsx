@@ -1,9 +1,14 @@
+import { EnvironmentBadge } from '../EnvironmentBadge'
+import { aiMode, aiLabels } from '../../core/environment'
+import { maskSql, planDraft, riskReview } from '../../ai/diagnostics'
+import { newMsg } from '../../ai/store'
+import { toast } from '../Toast'
 /* AI 面板：右侧对话列（挤压式布局）——头部 / 消息流 / 输入区
  * 输入区支持 / 快捷指令菜单与 @表名 补全（表清单来自当前连接元数据） */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAiStore } from '../../ai/store'
 import { activeProfileIdOf, applyProfileToSettings, isConfigured, loadAiProfiles, loadAiSettings } from '../../ai/settings'
-import { sendUserMessage } from '../../ai/chat'
+import { previewSqlRequest, sendUserMessage } from '../../ai/chat'
 import { activeCtx, refreshActiveContext } from '../../ai/prompts'
 import { useStore } from '../../core/store'
 import { loadStore, saveStore } from '../../core/storage'
@@ -41,6 +46,9 @@ function lastErrorInfo(): { sql: string; error: string } | null {
 }
 
 const SLASH_COMMANDS: SlashCmd[] = [
+  { cmd: '/risk', desc: '本地检查 SQL 风险，不发送给模型', build: null },
+  { cmd: '/plan', desc: '读取 EXPLAIN 并生成诊断草稿', build: null },
+  { cmd: '/index', desc: '生成索引建议草稿', build: null },
   {
     cmd: '/explain', desc: '解释当前编辑器中的 SQL',
     build: () => {
@@ -102,7 +110,13 @@ export function AiPanel() {
   const sessionId = useAiStore((s) => s.sessionId)
   const sessions = useAiStore((s) => s.sessions)
 
-  const [text, setText] = useState('')
+  const [normal, setNormal] = useState('')
+  const analysis = useAiStore(s => s.analysisDraft)
+  const prepare = useAiStore(s => s.prepareAnalysis)
+  const text = analysis ?? normal
+  const setText = analysis == null ? setNormal : prepare
+  const target = useStore(s => s.connections.find(c => c.id === activeCtx()?.connId))
+  const schema = useStore(() => activeCtx()?.schema)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [configured, setConfigured] = useState(() => isConfigured(loadAiSettings()))
   const [profiles, setProfiles] = useState(() => loadAiProfiles())
@@ -137,9 +151,9 @@ export function AiPanel() {
 
   /* 新开的空会话：每次打开面板（或新建/切入空会话）时重查当前连接的 Schema 与表清单，刷新 AI 上下文 */
   useEffect(() => {
-    if (!open || messages.length) return
+    if (!open || messages.length || analysis != null) return
     void refreshActiveContext()
-  }, [open, sessionId, messages.length])
+  }, [open, sessionId, messages.length, target, schema, analysis != null])
 
   /* 自动滚动到底部（消息数量或流式内容变化时） */
   useEffect(() => {
@@ -180,14 +194,40 @@ export function AiPanel() {
     let content = (raw ?? text).trim()
     if (!content || busy) return
 
+    if (analysis != null) {
+      if (raw) return
+      if (!isConfigured(loadAiSettings())) { useAiStore.getState().setSettingsOpen(true); return }
+      prepare(null)
+      await sendUserMessage(content, true)
+      return
+    }
     /* / 指令展开 */
     if (content.startsWith('/')) {
       const cmd = SLASH_COMMANDS.find((c) => content.toLowerCase().startsWith(c.cmd + ' ') || content.toLowerCase() === c.cmd)
       if (cmd) {
+        if (['/plan','/risk','/index'].includes(cmd.cmd)) {
+          const sql = activeTabSql()
+          if (!sql) { toast.warn('请在当前编辑器中填写 SQL'); return }
+          try {
+            if (cmd.cmd === '/risk') useAiStore.getState().append(newMsg('assistant', riskReview(sql), {kind:'notice',done:true}))
+            else if (cmd.cmd === '/plan') prepare(await planDraft(sql))
+            else prepare('请评估以下 SQL 的索引需求、联合索引顺序和写入成本，列出验证步骤，避免假设已有索引。\n' + maskSql(sql))
+            if (!raw || normal.startsWith('/')) setNormal('')
+          } catch (e) { toast.error(String(e)) }
+          return
+        }
         if (cmd.cmd === '/clear') {
           useAiStore.getState().clear()
           setText('')
           return
+        }
+        if (['/fix', '/explain', '/optimize'].includes(cmd.cmd)) {
+          const sql = cmd.cmd === '/fix' ? lastErrorInfo()?.sql : activeTabSql()
+          if (!sql) { toast.warn(cmd.cmd === '/fix' ? '当前标签页没有报错' : '当前编辑器为空'); return }
+          if (previewSqlRequest(cmd.cmd, sql)) {
+            if (!raw || normal.startsWith('/')) setNormal('')
+            return
+          }
         }
         content = cmd.build?.() ?? content
       } else {
@@ -195,6 +235,7 @@ export function AiPanel() {
       }
     }
 
+    if (!isConfigured(loadAiSettings())) { useAiStore.getState().setSettingsOpen(true); return }
     setText('')
     if (inputRef.current) inputRef.current.style.height = 'auto'
     await sendUserMessage(content)
@@ -261,6 +302,11 @@ export function AiPanel() {
         <button className="btn sm icon" title="收起面板 (Esc)" onClick={() => useAiStore.getState().setOpen(false)}><IconChevronRight /></button>
       </div>
 
+      <div className="ai-target" title={ctx?.connName}>
+        <EnvironmentBadge cfg={target} />
+        <span>{ctx ? ctx.connName + ' / ' + (ctx.schema || '未选库') : '未选择连接'}</span>
+        <b>{analysis != null ? '独立诊断' : aiLabels[aiMode(target)]}</b>
+      </div>
       {/* 会话栏：当前会话标题 / 新增 / 会话历史 */}
       <div className="ai-sess-bar">
         <span className="ai-sess-title" title={current?.title ?? ''}>{current?.title ?? '新会话'}</span>
@@ -274,9 +320,9 @@ export function AiPanel() {
           <div className="ai-empty">
             <div className="ai-empty-icon"><FlowerLogo still={loadAiSettings().reduceMotion} /></div>
             <div className="ai-empty-title">嗨！我是您的SQL助手</div>
-            {configured ? (
+            {analysis != null ? <div className="ai-empty-hint">诊断草稿已准备好，请检查下方内容。</div> : configured ? (
               <>
-                <div className="ai-empty-hint">会自动注入当前连接（{ctx ? `「${ctx.connName}」` : '未选择连接'}）的上下文，试试：</div>
+                <div className="ai-empty-hint">{aiMode(target) === 'assist' ? '仅根据输入提供建议，不读取数据库。' : '当前连接：' + ctx?.connName}</div>
                 <button className="ai-chip" onClick={() => void send('当前连接的库里有哪些表？各自大概存什么数据？')}>看看当前库有哪些表</button>
                 <button className="ai-chip" onClick={() => void send('帮我写一个统计订单金额 Top 10 用户的 SQL')}>写个统计订单 Top10 的 SQL</button>
                 <button className="ai-chip" onClick={() => void send('/explain')}>解释编辑器里的 SQL</button>
@@ -315,12 +361,17 @@ export function AiPanel() {
             ))}
           </div>
         )}
+        {analysis != null ? <div className="ai-draft-note">请核对草稿，发送时不附加会话历史或数据库工具。
+          <button className="btn sm" onClick={() => prepare(null)}>取消草稿</button></div> :
+          <div className="ai-shortcuts">{SLASH_COMMANDS.slice(0,3).map((c,i) =>
+            <button className="btn sm ghost" key={c.cmd} disabled={busy} title={c.desc} onClick={() => void send(c.cmd)}>{['风险检查','执行计划','索引建议'][i]}</button>)}</div>}
         <div className="ai-input-row">
           <textarea
             ref={inputRef}
             className="ai-input"
             placeholder={configured ? '问我任何 SQL / 数据问题，@表名 可带结构，/ 使用快捷指令' : '尚未配置模型，点击发送前往设置…'}
-            rows={1}
+            key={analysis == null ? 'chat' : 'analysis'}
+            rows={analysis == null ? 1 : 6}
             value={text}
             onChange={(e) => {
               setText(e.target.value)
@@ -336,7 +387,7 @@ export function AiPanel() {
           )}
         </div>
         <div className="ai-input-hint">
-          Enter 发送 · Shift+Enter 换行 · @表名 注入结构 · / 快捷指令
+          {analysis != null ? '发送前请检查 SQL、库表名和执行计划是否含敏感信息' : 'Enter 发送 · Shift+Enter 换行 · / 快捷指令'}
         </div>
       </div>
 

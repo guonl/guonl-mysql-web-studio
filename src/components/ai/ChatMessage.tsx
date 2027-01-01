@@ -1,3 +1,6 @@
+import { aiMode } from '../../core/environment'
+import { permitsRead } from '../../../bridge/policy.mjs'
+import { splitStatements } from '../../core/sql'
 /* AI 会话消息渲染：用户 / 助手 / 工具卡片 / 系统提示 四类
  * SQL 代码块工具条（复制/插入/运行）通过事件委托处理 */
 import { useState } from 'react'
@@ -29,7 +32,14 @@ function onMarkdownClick(e: React.MouseEvent<HTMLDivElement>) {
   }
   if (action === 'run') {
     // 插入编辑器后走与手动运行一致的执行入口（结果进结果区页签）
-    const tabId = useStore.getState().activeTabId
+    const state = useStore.getState()
+    const tabId = state.activeTabId
+    const tab = state.tabs.find(t => t.id === tabId)
+    const access = aiMode(state.connections.find(c => c.id === tab?.connId))
+    if (access === 'assist' || (access === 'read' && !splitStatements(sql).every(permitsRead))) {
+      toast.warn('当前连接的 AI 权限不允许直接执行该 SQL')
+      return
+    }
     if (!tabId) { toast.warn('请先在结果区上方新建查询标签页'); return }
     useStore.getState().pushEditorIntent('insert', sql)
     void runTabSql(tabId, sql)

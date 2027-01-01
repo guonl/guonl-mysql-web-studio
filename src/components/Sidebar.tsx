@@ -1,10 +1,13 @@
+import { isReadOnly } from '../../bridge/policy.mjs'
+import { EnvironmentBadge } from './EnvironmentBadge'
+import { Monitor } from './Monitor'
 /* 左侧资源树：连接 → Schema → 表/视图 → 列 */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useStore, getAdapter } from '../core/store'
 import { ensureConnected, disconnectConn, runTabSql, openQueryTab } from '../core/connOps'
 import type { ConnectionConfig, TableMeta } from '../core/types'
 import { copyText } from '../core/utils'
-import { buildTopN, quoteTable } from '../core/sql'
+import { buildTopN, quoteIdent, quoteTable } from '../core/sql'
 import { openContextMenu } from './ContextMenu'
 import { openConnModal, openExportModal, openSchemaModal, openSqlModal, openTableDesigner, exportTableCsv, confirmDialog } from './ModalHost'
 import { toast } from './Toast'
@@ -65,6 +68,7 @@ export function Sidebar() {
   const sidePanelCollapsed = useStore((s) => s.prefs.sidePanelCollapsed)
   const sidebarCollapsed = useStore((s) => s.prefs.sidebarCollapsed)
 
+  const [monitor, setMonitor] = useState<ConnectionConfig>()
   const [filter, setFilter] = useState('')
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState<Set<string>>(new Set())
@@ -245,15 +249,20 @@ export function Sidebar() {
     }
   }
 
-  const openTopRows = (cfg: ConnectionConfig, schema: string, table: string, limit: number) => {
-    const sql = `SELECT * FROM ${quoteTable(schema, table)}\nLIMIT ${limit};`
+  const openTopRows = async (cfg: ConnectionConfig, schema: string, table: string, limit: number) => {
+    const pk = await ensureConnected(cfg).then(ad => ad.getPK(schema, table)).catch(() => [])
+    if (!useStore.getState().connections.includes(cfg)) return
+    const order = pk.length ? ' ORDER BY ' + pk.map(quoteIdent).join(', ') : ''
+    const sql = `SELECT * FROM ${quoteTable(schema, table)}${order};`
     const id = openQueryTab({ title: `${table} · 前 ${limit} 行`, sql, connId: cfg.id, schema })
-    void runTabSql(id)
+    void runTabSql(id, sql, { size: limit })
   }
 
   const setTabSchema = (cfg: ConnectionConfig, schema: string) => {
     /* 全局活动 Schema 切到该连接 × 库（AI 助手跟随）；活动标签页也一并切换连接绑定，
        避免出现「标签页仍绑旧连接、Schema 却是新连接的库」的错乱组合 */
+    const current = useStore.getState().tabs.find(t => t.id === activeTabId)
+    if (current?.running || current?.transaction) { toast.warn('请先结束当前执行或事务'); return }
     useStore.getState().setActiveSchema(cfg.id, schema)
     if (activeTabId) useStore.getState().updateTab(activeTabId, { connId: cfg.id, schema })
     toast.info(`活动 Schema → ${cfg.name} / ${schema}`)
@@ -263,7 +272,7 @@ export function Sidebar() {
     { label: '复制表名', icon: <IconCopy />, onClick: () => { void copyText(t.name).then((ok) => ok && toast.success(`已复制 ${t.name}`)) } },
     { label: `复制 \`${schema}\`.\`${t.name}\``, icon: <IconCopy />, onClick: () => { void copyText(`${schema}.${t.name}`).then((ok) => ok && toast.success('已复制全限定表名')) } },
     { sep: true } as const,
-    { label: '设计表…', icon: <IconWrench />, disabled: t.type === 'VIEW', onClick: () => openTableDesigner(cfg.id, schema, t.name) },
+    { label: '设计表…', icon: <IconWrench />, disabled: t.type === 'VIEW' || isReadOnly(cfg), onClick: () => openTableDesigner(cfg.id, schema, t.name) },
     { label: '查看 DDL', icon: <IconDoc />, onClick: () => void showDdl(cfg, schema, t.name) },
     { label: '最近 10 条记录', icon: <IconHistory />, onClick: () => void openTopN(cfg, schema, t.name, 10) },
     { label: '查看前 100 行', icon: <IconTable />, onClick: () => openTopRows(cfg, schema, t.name, 100) },
@@ -281,15 +290,16 @@ export function Sidebar() {
       connected
         ? { label: '断开连接', icon: <IconPlug />, onClick: () => void disconnectConn(cfg) }
         : { label: '打开连接', icon: <IconPlug />, onClick: () => void expandConn(cfg) },
+      { label: '会话与慢查询…', icon: <IconHistory />, disabled: cfg.type === 'demo', onClick: () => setMonitor(cfg) },
       { label: '刷新元数据', icon: <IconRefresh />, disabled: !connected, onClick: () => void refreshConn(cfg) },
       { label: '新建查询', icon: <IconDoc />, disabled: !connected, onClick: () => openQueryTab({ connId: cfg.id, schema: rt?.currentSchema ?? cfg.database }) },
-      { label: '新建 Schema…', icon: <IconPlus />, disabled: !connected, onClick: () => openSchemaModal(cfg.id) },
+      { label: '新建 Schema…', icon: <IconPlus />, disabled: !connected || isReadOnly(cfg), onClick: () => openSchemaModal(cfg.id) },
       { sep: true } as const,
       { label: '编辑连接', icon: <IconEdit />, onClick: () => openConnModal(cfg) },
       { label: '删除连接', icon: <IconTrash />, danger: true, onClick: () => {
         void confirmDialog({
           title: '删除连接',
-          message: <>确定删除连接 <b>{cfg.name}</b> 吗？<br />相关脚本会保留，标签页将解除绑定。</>,
+          message: <>确定删除连接 <b>{cfg.name}</b> 吗？<br />相关脚本会保留，标签页将解除绑定，未提交事务将回滚。</>,
           danger: true,
         }).then((ok) => {
           if (ok) { useStore.getState().removeConnection(cfg.id); toast.success('连接已删除') }
@@ -301,7 +311,7 @@ export function Sidebar() {
   const schemaMenu = (cfg: ConnectionConfig, schema: string) => [
     { label: '设为活动 Schema', icon: <IconSchema />, onClick: () => setTabSchema(cfg, schema) },
     { label: '在此新建查询', icon: <IconDoc />, onClick: () => openQueryTab({ connId: cfg.id, schema }) },
-    { label: '新建表…', icon: <IconPlus />, onClick: () => openTableDesigner(cfg.id, schema, null) },
+    { label: '新建表…', disabled: isReadOnly(cfg), icon: <IconPlus />, onClick: () => openTableDesigner(cfg.id, schema, null) },
     { label: '刷新表', icon: <IconRefresh />, onClick: () => {
       const ad = getAdapter(cfg)
       if (!ad) return
@@ -424,16 +434,18 @@ export function Sidebar() {
             label={
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <span className={`status-dot ${status}`} />
-                {cfg.name}
+                <EnvironmentBadge cfg={cfg} />{cfg.name}
                 {cfg.type === 'demo' && <span className="badge demo">DEMO</span>}
               </span>
             }
             title={`${cfg.name}${rt?.serverVersion ? ` — MySQL ${rt.serverVersion}` : ''}${rt?.error ? `\n${rt.error}` : ''}`}
-            right={
-              loading.has(connKey)
+            right={<>
+              {cfg.type !== 'demo' && <button className="icon-btn" title="会话与慢查询" aria-label={'会话与慢查询 · ' + cfg.name}
+                onClick={e => { e.stopPropagation(); setMonitor(cfg) }}><IconHistory /></button>}
+              {loading.has(connKey)
                 ? <span className="spin"><IconRefresh /></span>
-                : schemas ? <span className="cnt">{schemas.length}</span> : null
-            }
+                : schemas ? <span className="cnt">{schemas.length}</span> : null}
+            </>}
             onCaret={() => void expandConn(cfg)}
             onClick={() => void expandConn(cfg)}
             onContextMenu={(e) => openContextMenu(e, connMenu(cfg))}
@@ -452,7 +464,7 @@ export function Sidebar() {
                     : status === 'connected' ? '没有可见的 Schema' : '点击展开以连接并列出 Schema'}
                 </div>
               )}
-              {status === 'connected' && !kw && (
+              {status === 'connected' && !kw && !isReadOnly(cfg) && (
                 <div className="tree-add" title="新建 Schema（数据库）" onClick={() => openSchemaModal(cfg.id)}>
                   <IconPlus /> 新建 Schema
                 </div>
@@ -469,6 +481,7 @@ export function Sidebar() {
       className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}
       style={{ '--sidebar-w': `${useStore.getState().prefs.sidebarWidth}px` } as React.CSSProperties}
     >
+      {monitor && <Monitor cfg={monitor} onClose={() => setMonitor(undefined)} />}
       {sidebarCollapsed ? (
         /* 收起态：整体缩为窄条，点击展开恢复原宽度 */
         <button

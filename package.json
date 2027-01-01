@@ -1,7 +1,7 @@
 {
   "name": "mysql-web-studio",
   "private": true,
-  "version": "1.0.0",
+  "version": "0.2.0",
   "description": "纯前端 MySQL 客户端（MySQL Web Studio）",
   "author": "guonl",
   "repository": {
@@ -23,7 +23,9 @@
     "dist:linux": "npm run build && electron-builder --linux --publish never",
     "preview": "vite preview",
     "bridge": "node scripts/bridge-server.mjs",
-    "build:ext": "npm run build && node scripts/build-ext.mjs"
+    "build:ext": "npm run build && node scripts/build-ext.mjs",
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "test:mysql": "node --test tests/mysql.integration.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.6",

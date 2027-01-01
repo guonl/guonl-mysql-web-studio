@@ -1,3 +1,6 @@
+import { environmentLabel, aiMode } from '../../core/environment'
+import { permitsRead } from '../../../bridge/policy.mjs'
+import { activeCtx } from '../prompts'
 /* AI Agent 工具层：五工具定义（OpenAI tools 格式）+ 执行（确认矩阵 + 摘要回填）
  *
  * - 元数据类工具（list_schemas/list_tables/describe_table/sample_data）直接执行；
@@ -120,23 +123,27 @@ function summarizeQuery(cols: ColumnMeta[], rows: unknown[][], rowCount: number,
 /** 解析目标连接与 Schema：工具参数 > 活动标签页 > 连接默认库 */
 function resolveTarget(schema?: string) {
   const st = useStore.getState()
-  const tab = st.tabs.find((t) => t.id === st.activeTabId)
-  const conn = st.connections.find((c) => c.id === tab?.connId) ?? st.connections[0]
+  const ctx = activeCtx()
+  const conn = st.connections.find(c => c.id === ctx?.connId)
   if (!conn) throw new Error('当前没有可用连接，请先在左侧创建并连接一个数据库')
-  return { conn, schema: schema?.trim() || tab?.schema || conn.database || '' }
+  if (aiMode(conn) === 'assist') throw new Error('该连接只允许 AI 给出建议')
+  return { conn, schema: schema?.trim() || ctx?.schema || conn.database || '' }
 }
 
 /** 统一执行：ensureConnected → adapter.execute → 错误归一为工具结果文本 */
-async function execSql(sql: string, schema?: string): Promise<string> {
+async function execSql(sql: string, target: ReturnType<typeof resolveTarget>): Promise<string> {
   try {
-    const { conn, schema: sch } = resolveTarget(schema)
+    const { conn, schema: sch } = target
+    if (!useStore.getState().connections.includes(conn)) throw new Error('连接已变更，已取消执行')
     const ad = await ensureConnected(conn)
-    const rs = await ad.execute(sql, sch || undefined)
-    if (rs.columns.length) return `${PREFIX}\n${summarizeQuery(rs.columns, rs.rows, rs.rowCount)}`
+    if (!useStore.getState().connections.includes(conn)) throw new Error('连接已变更，已取消执行')
+    const rs = await ad.execute(sql, sch || undefined, useStore.getState().prefs.maxRows)
+    if (conn.environment === 'production' && rs.columns.length) return PREFIX + '\n生产环境仅返回列名和行数，不返回样本。列：' + rs.columns.map(c => c.name).join(', ') + '，行数：' + rs.rowCount
+    if (rs.columns.length) return `${PREFIX}\n${summarizeQuery(rs.columns, rs.rows, rs.rowCount, rs.truncated ? '仅显示已加载行' : undefined)}`
     return `${PREFIX}\n执行成功。${rs.affected != null ? `受影响行数：${rs.affected}。` : ''}${rs.notice ? `\n提示：${rs.notice}` : ''}`
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
-    return `${PREFIX}\n执行失败：${msg}\n请据此修正 SQL 后重试，或向用户说明原因。`
+    return `${PREFIX}\n执行失败：${msg}\n请说明失败原因，写操作结果未知时禁止自动重试。`
   }
 }
 
@@ -194,10 +201,11 @@ async function toolSampleData(args: Record<string, unknown>): Promise<string> {
   const n = Math.min(Math.max(Number(args.n) || 10, 1), 20)
   try {
     const { conn, schema } = resolveTarget(args.schema as string | undefined)
+    if (conn.environment === 'production') return PREFIX + ' 生产环境禁止 AI 抽样'
     const sql = `SELECT * FROM ${quoteTable(schema, table)} LIMIT ${n}`
     const ad = await ensureConnected(conn)
     const rs = await ad.execute(sql, schema || undefined)
-    return `${PREFIX}\n表 ${quoteTable(schema, table)} 抽样（LIMIT ${n}）：\n${summarizeQuery(rs.columns, rs.rows, rs.rowCount)}`
+    return `${PREFIX}\n表 ${quoteTable(schema, table)} 抽样（LIMIT ${n}）：\n${summarizeQuery(rs.columns, rs.rows, rs.rowCount, rs.truncated ? '仅显示已加载行' : undefined)}`
   } catch (e) {
     return `${PREFIX}\n获取失败：${e instanceof Error ? e.message : String(e)}`
   }
@@ -208,21 +216,27 @@ async function toolSampleData(args: Record<string, unknown>): Promise<string> {
 async function toolRunQuery(args: Record<string, unknown>): Promise<string> {
   const sql = String(args.sql ?? '').trim().replace(/;\s*$/, '')
   if (!sql) return `${PREFIX}\n失败：缺少 sql 参数`
-  const schema = args.schema as string | undefined
+  let target
+  try { target = resolveTarget(args.schema as string | undefined) }
+  catch { return PREFIX + ' 请先选择目标连接' }
+  const { conn, schema } = target
+  if (aiMode(conn) === 'read' && !permitsRead(sql)) return PREFIX + ' 当前 AI 权限为只读，此操作已拦截'
+  const label = environmentLabel(conn) + ' · ' + conn.name + (conn.host ? ' · ' + conn.user + '@' + conn.host + ':' + conn.port : '')
+  const approvalKey = JSON.stringify([conn.environment,conn.aiAccess,conn.id, conn.host, conn.port, conn.user, conn.wsUrl, schema, sql])
 
   /* 本地分级（模型不可绕过） */
   const report = classifySql(sql)
   const { autoRunReadOnly } = loadAiSettings()
 
   /* 确认矩阵：L0 且 autoRunReadOnly 或 会话已放行 → 自动执行；其余弹窗 */
-  const autoAllowed = report.level === 0 && (autoRunReadOnly || isApprovedSql(sql))
+  const autoAllowed = conn.environment !== 'production' && report.level === 0 && (autoRunReadOnly || isApprovedSql(approvalKey))
   if (!autoAllowed) {
     const d = await useAiStore.getState().requestConfirm({
-      sql,
+      sql, target: label, approvalKey,
       schema,
       level: report.level,
       features: report.features,
-      allowRemember: report.level === 0, // 仅 L0 提供「记住」放行
+      allowRemember: conn.environment !== 'production' && report.level === 0, // 仅 L0 提供「记住」放行
     })
     if (d === 'deny') {
       return `${PREFIX}\n用户拒绝执行该 SQL。请勿再次发起这条语句，改为向用户说明风险或给出建议。`
@@ -237,13 +251,15 @@ async function toolRunQuery(args: Record<string, unknown>): Promise<string> {
     exec = appendLimit(exec, prefs.maxRows)
     note = `已自动附加 LIMIT ${prefs.maxRows}`
   }
-  return execSql(exec, schema) + (note ? `\n${note}` : '')
+  return (await execSql(exec, target)) + (note ? `\n${note}` : '')
 }
 
 /* ---------------- 分发 ---------------- */
 
 /** 执行一次工具调用，返回回填给模型的结果文本 */
 export async function runTool(name: string, argsJson: string): Promise<string> {
+  const current = useStore.getState().connections.find(c => c.id === activeCtx()?.connId)
+  if (aiMode(current) === 'assist') return PREFIX + ' 请先选择允许数据库工具的连接，当前仅建议'
   let args: Record<string, unknown> = {}
   try {
     args = argsJson ? JSON.parse(argsJson) as Record<string, unknown> : {}

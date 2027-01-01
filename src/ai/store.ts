@@ -75,7 +75,7 @@ function loadSessionsFile(): SessionsFile {
     title: deriveTitle(legacy) || DEFAULT_TITLE, // 无历史记录时用默认标题
     updatedAt: Date.now(),
   }
-  if (legacy.length) persistSessionMsgs(meta.id, legacy)
+  if (legacy.length) { persistSessionMsgs(meta.id, legacy); removeStore(SESSION_KEY) }
   const file: SessionsFile = { current: meta.id, sessions: [meta] }
   saveStore(INDEX_KEY, file)
   return file
@@ -111,6 +111,8 @@ function touchMeta(sessions: SessionMeta[], id: string, msgs?: ChatMsg[], schema
 export interface PendingConfirm {
   id: string
   sql: string
+  target: string
+  approvalKey: string
   schema?: string
   level: RiskLevel
   features: string[]
@@ -122,6 +124,8 @@ export interface PendingConfirm {
 /* ---------------- Store ---------------- */
 
 interface AiState {
+  analysisDraft: string | null
+  prepareAnalysis: (text: string | null) => void
   open: boolean
   settingsOpen: boolean
   /** 当前会话 id（多会话，FR-12） */
@@ -171,6 +175,8 @@ export const useAiStore = create<AiState>((set, get) => {
   }
 
   return {
+  analysisDraft: null,
+  prepareAnalysis: text => set({ analysisDraft: text, open: true }),
   open: false,
   settingsOpen: false,
   sessionId: boot.current,
@@ -199,7 +205,9 @@ export const useAiStore = create<AiState>((set, get) => {
     persistSessionMsgs(sessionId, messages)
     const meta: SessionMeta = { id: uid('sess'), title: DEFAULT_TITLE, updatedAt: Date.now() }
     // 顺手清掉索引里的空会话（含刚离开的空会话），避免累积占名额
-    const list = pruneEmptySessions([meta, ...touchMeta(sessions, sessionId, messages)], meta.id).slice(0, MAX_SESSIONS)
+    const all = pruneEmptySessions([meta, ...touchMeta(sessions, sessionId, messages)], meta.id)
+    for (const old of all.slice(MAX_SESSIONS)) removeStore(`${SESSION_KEY}.${old.id}`)
+    const list = all.slice(0, MAX_SESSIONS)
     saveStore(INDEX_KEY, { current: meta.id, sessions: list })
     set({ sessionId: meta.id, sessions: list, messages: [], streaming: false, busy: false, abort: null, approvedSqls: [] })
   },
@@ -217,6 +225,7 @@ export const useAiStore = create<AiState>((set, get) => {
   deleteSession: (id) => {
     settleBusy()
     const { sessionId, sessions } = get()
+    removeStore(`${SESSION_KEY}.${id}`)
     const rest0 = sessions.filter((s) => s.id !== id)
     if (!rest0.length) {
       // 删光：重建一个空会话
@@ -301,9 +310,8 @@ export const useAiStore = create<AiState>((set, get) => {
   resolveConfirm: (d, remember) => {
     const p = get().pendingConfirm
     if (!p) return
-    if (d === 'run' && remember) {
-      const norm = p.sql.replace(/\s+/g, ' ').trim()
-      set({ approvedSqls: [...get().approvedSqls, norm] })
+    if (d === 'run' && remember && p.allowRemember) {
+      set({ approvedSqls: [...get().approvedSqls, p.approvalKey] })
     }
     set({ pendingConfirm: null })
     p.resolve(d)
@@ -321,8 +329,6 @@ export function sessionMessagesOf(id: string): ChatMsg[] {
   return loadSessionMsgs(id)
 }
 
-/** 语句是否在会话放行名单内（空白归一后精确匹配） */
-export function isApprovedSql(sql: string): boolean {
-  const norm = sql.replace(/\s+/g, ' ').trim()
-  return useAiStore.getState().approvedSqls.includes(norm)
+export function isApprovedSql(key: string): boolean {
+  return useAiStore.getState().approvedSqls.includes(key)
 }

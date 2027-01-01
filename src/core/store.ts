@@ -1,3 +1,4 @@
+import { releaseConnection, releaseTab } from './tabSessions'
 /* 全局状态（Zustand） */
 import { create } from 'zustand'
 import type {
@@ -17,10 +18,11 @@ export function registerAdapter(connId: string, ad: DriverAdapter) {
   adapters.set(connId, ad)
 }
 export async function disposeAdapter(connId: string) {
+  releaseConnection(connId)
   const ad = adapters.get(connId)
   if (ad) {
-    try { await ad.close() } catch { /* ignore */ }
     adapters.delete(connId)
+    try { await ad.close() } catch { /* ignore */ }
   }
 }
 
@@ -62,7 +64,7 @@ interface AppState {
   runtime: Record<string, ConnRuntime>
   meta: Record<string, ConnMetaCache>
   /** 全局活动 Schema（连接 × 库）：左侧树最后打开 / 右键「设为活动 Schema」的库。
-   *  AI 助手上下文以它为最高优先级——小助手跟随用户当前的浏览焦点（Schema 维度） */
+   *  未绑定查询标签页时供 AI 上下文使用。 */
   activeSchemaRef: { connId: string; schema: string } | null
   tabs: QueryTab[]
   activeTabId: string
@@ -128,7 +130,7 @@ function doPersist() {
   saveStore('connections', s.connections.map((c) => (c.rememberPassword ? c : { ...c, password: undefined })))
   saveStore('activeTabId', s.activeTabId)
   /* 结果集是会话临时态，不落盘（刷新后为空是预期行为） */
-  saveStore('tabs', s.tabs.map((t) => ({ ...t, results: [] })))
+  saveStore('tabs', s.tabs.map((t) => ({ ...t, transaction: false, results: [] })))
   saveStore('scripts', s.scripts)
   saveStore('history', s.history)
   saveStore('prefs', s.prefs)
@@ -155,7 +157,7 @@ const loadTabs = (): { tabs: QueryTab[]; activeTabId: string } => {
     /* 恢复上次的活动标签页（旧数据无 activeTabId 时回落到第一个） */
     const savedActive = loadStore<string>('activeTabId', '')
     return {
-      tabs: tabs.map((t) => ({ ...t, running: false, results: t.results?.slice(-12) ?? [] })),
+      tabs: tabs.map((t) => ({ ...t, transaction: false, running: false, results: [] })),
       activeTabId: tabs.some((t) => t.id === savedActive) ? savedActive : tabs[0].id,
     }
   }
@@ -200,8 +202,19 @@ export const useStore = create<AppState>((set, get) => ({
         // 适配器在构造时固化连接参数，参数有变必须销毁旧实例，
         // 否则 ensureConnected 复用旧适配器，重连仍会使用旧地址
         const sig = (x: ConnectionConfig) =>
-          [x.type, x.host, x.port, x.user, x.password, x.database, x.wsUrl].join('\u0000')
-        if (sig(old) !== sig(c)) void disposeAdapter(c.id)
+          [x.type, x.host, x.port, x.user, x.password, x.database, x.wsUrl, x.environment, x.readOnly, x.aiAccess].join('\u0000')
+        if (sig(old) !== sig(c)) {
+          void disposeAdapter(c.id)
+          const { [c.id]: previous, ...meta } = st.meta
+          return {
+            connections: st.connections.map(x => x.id === c.id ? c : x),
+            runtime: { ...st.runtime, [c.id]: { status: 'disconnected' as const } },
+            activeSchemaRef: st.activeSchemaRef?.connId === c.id ? null : st.activeSchemaRef,
+            meta,
+            tabs: st.tabs.map(t => t.connId === c.id
+              ? { ...t, results: [], activeResultId: undefined, schema: c.database, transaction: false, running: false } : t),
+          }
+        }
       }
       return {
         connections: old
@@ -220,7 +233,7 @@ export const useStore = create<AppState>((set, get) => ({
         connections: st.connections.filter((c) => c.id !== id),
         runtime, meta,
         activeSchemaRef: st.activeSchemaRef?.connId === id ? null : st.activeSchemaRef,
-        tabs: st.tabs.map((t) => (t.connId === id ? { ...t, connId: undefined } : t)),
+        tabs: st.tabs.map((t) => (t.connId === id ? { ...t, connId: undefined, schema: undefined, results: [], transaction: false, running: false } : t)),
       }
     })
     persist()
@@ -292,6 +305,7 @@ export const useStore = create<AppState>((set, get) => ({
     return id
   },
   closeTab: (id) => {
+    releaseTab(id)
     set((st) => {
       const idx = st.tabs.findIndex((t) => t.id === id)
       const tabs = st.tabs.filter((t) => t.id !== id)
@@ -314,6 +328,13 @@ export const useStore = create<AppState>((set, get) => ({
     persist()
   },
   updateTab: (id, patch) => {
+    const tab = get().tabs.find(t => t.id === id)
+    if (tab?.schema && 'schema' in patch && !patch.schema && !tab.transaction && !tab.running) releaseTab(id)
+    if (tab && 'connId' in patch && tab.connId !== patch.connId) {
+      if (tab.running || tab.transaction) return
+      releaseTab(id)
+      patch = { ...patch, results: [], activeResultId: undefined }
+    }
     set((st) => ({ tabs: st.tabs.map((t) => (t.id === id ? { ...t, ...patch } : t)) }))
     persist()
   },

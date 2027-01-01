@@ -1,9 +1,12 @@
+import { isReadOnly } from '../../bridge/policy.mjs'
+import { EnvironmentBadge } from './EnvironmentBadge'
 /* 工作台：编辑器标签页 + 工具条 + SQL 编辑器 + 结果面板（可拖拽分隔） */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useStore, getAdapter } from '../core/store'
 import { IS_EXTENSION } from '../core/storage'
 import { ensureConnected, runTabSql } from '../core/connOps'
-import { formatSql } from '../core/sql'
+import { stopTab } from '../core/tabSessions'
+import { currentStatement, formatSql } from '../core/sql'
 import { copyText, downloadText } from '../core/utils'
 import { CodeMirrorEditor, type EditorHandle } from './CodeMirrorEditor'
 import { ResultsPanel } from './ResultsPanel'
@@ -135,14 +138,18 @@ export function Workbench() {
   const schemas = tab.connId ? meta[tab.connId]?.schemas : undefined
 
   /* ---------------- 动作 ---------------- */
-  const run = () => {
-    const sel = editorRef.current?.getSelection()
-    void runTabSql(tab.id, sel)
+  const run = (all = false) => {
+    const editor = editorRef.current
+    if (!editor) return
+    const sel = editor.getSelection()
+    const sql = all ? editor.getDoc() : sel ?? currentStatement(editor.getDoc(), editor.getCursor())
+    void runTabSql(tab.id, sql, { single: !all && !sel })
   }
 
   const doFormat = () => {
     const doc = editorRef.current?.getDoc() ?? tab.sql
     if (!doc.trim()) return
+    if (/^\s*DELIMITER\s+/im.test(doc)) { toast.warn('包含自定义分隔符，已保留原脚本格式'); return }
     useStore.getState().setTabSql(tab.id, formatSql(doc))
     toast.success('SQL 已美化')
   }
@@ -153,6 +160,7 @@ export function Workbench() {
     if (!c) return
     void ensureConnected(c)
       .then(() => {
+        if (useStore.getState().tabs.find(t => t.id === tab.id)?.connId !== c.id) return
         if (c.database) useStore.getState().updateTab(tab.id, { schema: c.database })
         /* tab 切连接 → 默认库同步为全局活动 Schema，AI 助手上下文跟随切换 */
         const cur = c.database || useStore.getState().runtime[c.id]?.currentSchema
@@ -184,6 +192,8 @@ export function Workbench() {
   const requestCloseTabs = async (ids: string[]) => {
     if (!ids.length) return
     const st = useStore.getState()
+    if (st.tabs.some(t => ids.includes(t.id) && (t.transaction || t.running)) &&
+        !window.confirm('关闭标签页会结束会话，未提交的事务将回滚。确认关闭？')) return
     const dirty = st.tabs.filter((t) => ids.includes(t.id) && t.savedScriptId && t.dirty)
     if (!dirty.length) {
       ids.forEach((id) => useStore.getState().closeTab(id))
@@ -244,6 +254,7 @@ export function Workbench() {
             onMouseDown={(e) => { if (e.button === 1) { e.preventDefault(); void requestCloseTabs([t.id]) } }}
             title={t.savedScriptName ? `脚本：${t.savedScriptName}（双击重命名）` : '双击重命名'}
           >
+            <EnvironmentBadge cfg={connections.find(c => c.id === t.connId)} />
             {editingId === t.id ? (
               <input
                 autoFocus defaultValue={t.title}
@@ -278,12 +289,16 @@ export function Workbench() {
       <div className="editor-toolbar">
         <button
           className={`run-btn ${tab.running ? 'running' : ''}`}
-          onClick={run} disabled={tab.running} title="运行当前语句（⌘/Ctrl+Enter）"
+          onClick={() => run()} disabled={tab.running} title="运行当前语句（⌘/Ctrl+Enter）"
         >
           <IconPlay /> {tab.running ? '运行中…' : '运行'}
         </button>
 
+        {tab.running
+          ? <button className="btn sm danger" onClick={() => void stopTab(tab.id).catch(e => toast.error(String(e)))}>停止</button>
+          : <button className="btn sm" title="运行全部语句（⌘/Ctrl+Shift+Enter）" onClick={() => run(true)}>全部运行</button>}
         <select
+          disabled={tab.running || tab.transaction}
           className="select editor-schema-select"
           value={tab.connId ?? ''}
           onChange={(e) => onConnChange(e.target.value)}
@@ -299,7 +314,7 @@ export function Workbench() {
           className="select editor-schema-select"
           value={tab.schema ?? ''}
           onChange={(e) => useStore.getState().updateTab(tab.id, { schema: e.target.value || undefined })}
-          disabled={!tab.connId}
+          disabled={!tab.connId || tab.running || tab.transaction}
           title="活动 Schema（未指定时使用连接默认库）"
         >
           <option value="">— Schema —</option>
@@ -308,7 +323,11 @@ export function Workbench() {
           ))}
         </select>
 
-        <span style={{ width: 8 }} />
+        {cfg && isReadOnly(cfg) && <EnvironmentBadge cfg={cfg} />}
+        {cfg && !isReadOnly(cfg) && cfg.type !== 'demo' && (tab.transaction ? <>
+          <button className="btn sm primary" disabled={tab.running} onClick={() => void runTabSql(tab.id, 'COMMIT')}>提交</button>
+          <button className="btn sm" disabled={tab.running} onClick={() => void runTabSql(tab.id, 'ROLLBACK')}>回滚</button>
+        </> : <button className="btn sm" disabled={tab.running} onClick={() => void runTabSql(tab.id, 'START TRANSACTION')}>开始事务</button>)}
 
         <button className="btn sm" onClick={() => setSaveOpen(true)} title="保存为脚本 (⌘/Ctrl+S)">
           <IconSave /> {tab.savedScriptName ? (tab.dirty ? '更新脚本 ●' : '已保存') : '保存脚本'}
@@ -331,7 +350,7 @@ export function Workbench() {
         ><IconTrash /></button>
 
         <span className="toolbar-hint">
-          <span className="kbd">⌘/Ctrl</span>+<span className="kbd">Enter</span> 运行 · 选中语句可只运行选中部分
+          <span className="kbd">⌘/Ctrl</span>+<span className="kbd">Enter</span> 运行当前语句或选区
         </span>
       </div>
 

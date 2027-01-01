@@ -1,3 +1,4 @@
+import { EnvironmentBadge } from './components/EnvironmentBadge'
 /* 应用入口：Topbar + Sidebar + Workbench + StatusBar + 全局宿主 */
 import { useEffect } from 'react'
 import { useStore } from './core/store'
@@ -150,7 +151,7 @@ export function App() {
         <span className="sep" />
         {currentConn ? (
           <span className="item">
-            {currentConn.name}
+            <EnvironmentBadge cfg={currentConn} />{currentConn.name}
             {currentRt?.serverVersion ? <b> · MySQL {currentRt.serverVersion}</b> : null}
             {currentRt?.status === 'connected'
               ? <span className="status-dot connected" style={{ marginLeft: 2 }} />

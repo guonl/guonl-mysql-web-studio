@@ -135,7 +135,7 @@ export function SqlModal({ title, sub, sql, filename, onClose, extraFoot, onExec
       sub={sub}
       width={760}
       resizable
-      onClose={onClose}
+      onClose={() => { if (!running) onClose() }}
       foot={
         <>
           {extraFoot}

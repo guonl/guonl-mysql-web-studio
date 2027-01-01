@@ -1,9 +1,13 @@
+import { isReadOnly } from '../../bridge/policy.mjs'
 /* 结果面板：结果集标签页 + 消息页 + 虚拟滚动表格（表头含字段注释）+ 结果集编辑 */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ColumnMeta, QueryTab, ResultSet } from '../core/types'
+import { checkEditable, type Editability } from '../core/editability'
 import { useStore } from '../core/store'
-import { ensureConnected } from '../core/connOps'
-import { buildInserts, buildUpdates, cellLiteral, extractTableFromSql, parseCellValue, quoteIdent, quoteTable, toCsv } from '../core/sql'
+import { drafts, emptyDraft, editCell, prepareRows, type Draft } from '../core/rowEdits'
+import { openSqlModal } from './ModalHost'
+import { getTabDriver, runTabSql } from '../core/connOps'
+import { buildInserts, buildUpdates, extractTableFromSql, quoteTable, toCsv } from '../core/sql'
 import { copyText, downloadText, fmtDuration, fmtNum, fmtTime, isNumLike, valueToText } from '../core/utils'
 import { openContextMenu, type CtxItem } from './ContextMenu'
 import { toast } from './Toast'
@@ -151,80 +155,26 @@ export function ResultsPanel({ tab }: { tab?: QueryTab }) {
   )
 }
 
-/* ---------------- 可编辑性判定 ---------------- */
-interface Editability {
-  ok: boolean
-  /** 不可编辑时的原因（tooltip 展示） */
-  reason?: string
-  /** 主键列下标 */
-  pkIdx: number[]
-}
-
-/**
- * 结果集可编辑判定：
- * 1. 是查询结果；2. 包含主键列；3. 非 DISTINCT/GROUP BY/UNION/聚合（行必须是物理行）；
- * 4. 全部列来自同一张表（排除 JOIN / 表达式列），且能拿到原始表名定位 UPDATE。
- */
-/* 单遍扫描剥离字符串与注释：后续关键字正则只看真实 SQL 结构，
-   避免 WHERE note = '如何 group by 处理' 或注释里的 distinct 造成误判 */
-function stripSqlLiterals(sql: string): string {
-  let out = ''
-  let i = 0
-  const n = sql.length
-  while (i < n) {
-    const ch = sql[i]
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const q = ch
-      i++
-      while (i < n) {
-        if (q !== '`' && sql[i] === '\\') { i += 2; continue } // 反斜杠转义（MySQL 字符串）
-        if (sql[i] === q) {
-          if (q !== '`' && sql[i + 1] === q) { i += 2; continue } // '' / "" 转义
-          i++
-          break
-        }
-        i++
-      }
-      out += q + q // 占位，保持词边界
-      continue
-    }
-    if (ch === '-' && sql[i + 1] === '-') { while (i < n && sql[i] !== '\n') i++; out += ' '; continue }
-    if (ch === '#') { while (i < n && sql[i] !== '\n') i++; out += ' '; continue }
-    if (ch === '/' && sql[i + 1] === '*') {
-      i += 2
-      while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) i++
-      i += 2
-      out += ' '
-      continue
-    }
-    out += ch
-    i++
-  }
-  return out
-}
-
-function checkEditable(rs: ResultSet): Editability {
-  const no = (reason: string): Editability => ({ ok: false, reason, pkIdx: [] })
-  if (rs.kind !== 'query') return no('仅查询结果支持编辑')
-  if (!rs.columns.length) return no('无列信息')
-  const pkIdx = rs.columns.map((c, i) => (c.key === 'PRI' ? i : -1)).filter((i) => i >= 0)
-  if (!pkIdx.length) return no('查询结果中未包含主键列，无法定位记录')
-  const bareSql = stripSqlLiterals(rs.sql)
-  if (/\b(distinct|group\s+by|union(\s+all)?|having)\b/i.test(bareSql) || /\b(count|sum|avg|min|max)\s*\(/i.test(bareSql)) {
-    return no('聚合 / 分组 / DISTINCT 结果不是物理行，不支持编辑')
-  }
-  const tables = new Set(rs.columns.map((c) => `${c.schema ?? ''}.${c.table ?? ''}`))
-  if (tables.size > 1) return no('列来自多张表（JOIN），不支持按主键更新')
-  if ([...tables][0] === '.') return no('缺少字段来源表信息，无法定位记录')
-  return { ok: true, pkIdx }
-}
-
 /* ---------------- 单个结果集（工具条 + 表格 + footer） ---------------- */
 function ResultView({ tabId, rs }: { tabId: string; rs: ResultSet }) {
   /* 编辑态：editing=修改模式；edits="行:列" -> 新值文本；saving=保存进行中 */
-  const [editing, setEditing] = useState(false)
-  const [edits, setEdits] = useState<Map<string, string>>(() => new Map())
+  const [editing, setEditing] = useState(() => drafts.has(rs))
+  const [draft, setDraft] = useState(() => drafts.get(rs) ?? emptyDraft())
+  const { edits, added, removed } = draft
+  const dirty = edits.size > 0 || added > 0 || removed.size > 0
   const [saving, setSaving] = useState(false)
+  const tab = useStore(s => s.tabs.find(t => t.id === tabId))
+  const source = useStore(s => s.connections.find(c => c.id === rs.connId))
+  const locked = saving || !!tab?.running
+  const view = useMemo(() => added ? {
+    ...rs, rows: rs.rows.concat(Array.from({ length: added }, () => Array(rs.columns.length).fill(undefined))),
+  } : rs, [added, rs])
+  const change = (fn: (next: Draft) => void) => {
+    const next = { added, edits: new Map(edits), removed: new Set(removed) }
+    fn(next)
+    drafts.set(rs, next)
+    setDraft(next)
+  }
 
   const editable = useMemo(() => checkEditable(rs), [rs])
   const pkSet = useMemo(() => new Set(editable.pkIdx), [editable])
@@ -267,142 +217,103 @@ function ResultView({ tabId, rs }: { tabId: string; rs: ResultSet }) {
     )
   }
 
-  /* 进入 / 退出修改模式；退出时若有未保存修改需确认 */
-  const toggleEdit = () => {
-    if (editing && edits.size > 0) {
-      if (!window.confirm(`有 ${edits.size} 处未保存的修改，退出修改模式将丢弃这些修改，确定？`)) return
-      setEdits(new Map())
-    }
-    setEditing((v) => !v)
-  }
-
-  /* 单元格提交：与原值相同则视为未修改 */
-  const onCellEdit = (r: number, c: number, text: string) => {
-    const orig = valueToText(rs.rows[r]?.[c])
-    setEdits((prev) => {
-      const next = new Map(prev)
-      if (text === orig) next.delete(`${r}:${c}`)
-      else next.set(`${r}:${c}`, text)
-      return next
-    })
-  }
-
-  /** 把已保存的行写回本地结果集（parseCellValue 按列类型还原值） */
-  const writeBack = (doneRows: Set<number>, byRow: Map<number, { c: number; text: string }[]>) => {
-    const next = rs.rows.map((row, r) => {
-      const chs = byRow.get(r)
-      if (!chs || !doneRows.has(r)) return row
-      const copy = row.slice()
-      for (const { c, text } of chs) copy[c] = parseCellValue(rs.columns[c], text)
-      return copy
-    })
-    useStore.getState().updateResultRows(tabId, rs.id, next)
-  }
-
-  /** 保存：按主键为每个修改行生成一条 UPDATE 并执行 */
-  const saveEdits = async () => {
-    if (!editable.ok || saving || edits.size === 0) return
-    const cfg = useStore.getState().connections.find((c) => c.id === rs.connId)
-    if (!cfg) { toast.error('找不到该结果集对应的数据库连接'); return }
-
-    /* 按行聚合单元格修改 */
-    const byRow = new Map<number, { c: number; text: string }[]>()
-    for (const [k, text] of edits) {
-      const [r, c] = k.split(':').map(Number)
-      const arr = byRow.get(r) ?? []
-      arr.push({ c, text })
-      byRow.set(r, arr)
-    }
-
-    /* 生成 UPDATE：SET 非主键字段，WHERE 主键定位 */
-    const col0 = rs.columns[0]
-    /* checkEditable 已保证 table/schema 非空且同表 */
-    const tbl = quoteTable(col0.schema || rs.schema, col0.table ?? '')
-    const upd: { r: number; sql: string }[] = []
-    try {
-      for (const [r, changes] of byRow) {
-        const row = rs.rows[r]
-        if (!row) continue
-        const where = editable.pkIdx.map((pi) => {
-          const pk = rs.columns[pi]
-          const v = row[pi]
-          if (v === null || v === undefined) throw new Error(`第 ${r + 1} 行主键「${pk.name}」为 NULL，无法定位记录`)
-          return `${quoteIdent(pk.orgName ?? pk.name)} = ${cellLiteral(pk, valueToText(v))}`
-        })
-        const sets = changes
-          .sort((a, b) => a.c - b.c)
-          .map(({ c, text }) => `${quoteIdent(rs.columns[c].orgName ?? rs.columns[c].name)} = ${cellLiteral(rs.columns[c], text)}`)
-        upd.push({ r, sql: `UPDATE ${tbl} SET ${sets.join(', ')} WHERE ${where.join(' AND ')}` })
-      }
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
-      return
-    }
-
-    setSaving(true)
-    let done: typeof upd = []
-    let failMsg: string | null = null
-    let connErr: string | null = null
-    try {
-      const adapter = await ensureConnected(cfg)
-      for (const u of upd) {
-        try {
-          await adapter.execute(u.sql, rs.schema ?? cfg.database)
-          done.push(u)
-        } catch (e) {
-          failMsg = e instanceof Error ? e.message : String(e)
-          break
-        }
-      }
-    } catch (e) {
-      connErr = e instanceof Error ? e.message : String(e)
-    } finally {
-      setSaving(false)
-    }
-    if (connErr) {
-      toast.error(`连接失败：${connErr}`)
-      return
-    }
-
-    /* 已成功的行写回本地结果集，并从待保存清单中移除 */
-    if (done.length) {
-      writeBack(new Set(done.map((u) => u.r)), byRow)
-      setEdits((prev) => {
-        const next = new Map(prev)
-        for (const u of done) for (const ch of byRow.get(u.r) ?? []) next.delete(`${u.r}:${ch.c}`)
-        return next
-      })
-    }
-    if (failMsg) {
-      toast.error(`保存失败：${failMsg}（已成功 ${done.length}/${upd.length} 行）`)
-      return
-    }
-    toast.success(`已保存 ${done.length} 行修改`)
+  const reset = () => {
+    drafts.delete(rs)
+    setDraft(emptyDraft())
     setEditing(false)
+  }
+  const toggleEdit = () => {
+    if (!editing) setEditing(true)
+    else if (!dirty || window.confirm('放弃全部未保存的修改？')) reset()
+  }
+  const onCellEdit = (r: number, c: number, text: string | null) => change(next => editCell(rs, next, r, c, text))
+  const add = (copy?: number) => change(next => {
+    const r = rs.rows.length + next.added++
+    if (copy == null) return
+    rs.columns.forEach((_, c) => {
+      if (pkSet.has(c)) return
+      const key = copy + ':' + c
+      const value = view.rows[copy][c]
+      if (edits.has(key)) editCell(rs, next, r, c, edits.get(key)!)
+      else if (value !== undefined) editCell(rs, next, r, c, value === null ? null : valueToText(value))
+    })
+  })
+  const paste = (r: number, c: number, text: string) => {
+    const lines = text.replace(/\r?\n$/, '').split(/\r?\n/).map(line => line.split('\t'))
+    if (lines.some((line, i) => line.length + c > rs.columns.length || removed.has(r+i) ||
+        (r+i < rs.rows.length && line.some((_, j) => pkSet.has(c+j))))) {
+      toast.warn('粘贴范围包含主键、待删除行或超出列数')
+      return
+    }
+    change(next => {
+      next.added = Math.max(added, r + lines.length - rs.rows.length)
+      lines.forEach((line, i) => line.forEach((v, j) => editCell(rs, next, r+i, c+j, v)))
+    })
+  }
+  const page = rs.page
+  const load = (offset: number) => {
+    if (page) void runTabSql(tabId, page.source, { single: true, size: page.size, page: { result: rs, offset } })
+  }
+  const saveEdits = () => {
+    if (!editable.ok || locked || !dirty) return
+    const cfg = useStore.getState().connections.find(c => c.id === rs.connId)
+    if (!cfg) return
+    try {
+      const { batch, preview, rows } = prepareRows(rs, editable.pkIdx, draft)
+      openSqlModal({
+        title: '确认保存 · ' + cfg.name + ' / ' + batch.schema + '.' + batch.table,
+        sub: '共 ' + batch.rows.length + ' 行，参数化执行，任一行失败将回滚整批变更',
+        sql: preview,
+        onExecute: async () => {
+          const current = useStore.getState().tabs.find(t => t.id === tabId)
+          if (!current?.results.includes(rs) || current.running || current.transaction || drafts.get(rs) !== draft) {
+            throw new Error('结果已改变或事务尚未结束，请重新检查后保存')
+          }
+          setSaving(true)
+          try {
+            const adapter = await getTabDriver(tabId, cfg)
+            if (!adapter.saveRows) throw new Error('当前连接不支持事务保存')
+            await adapter.saveRows(batch)
+            reset()
+            if (page) load(page.offset)
+            else useStore.getState().updateResultRows(tabId, rs.id, rows)
+            toast.success('已提交 ' + batch.rows.length + ' 行' + (!page && added ? '，请重新查询查看新增行' : ''))
+          } finally { setSaving(false) }
+        },
+      })
+    } catch (e) { toast.error(e instanceof Error ? e.message : String(e)) }
   }
 
   return (
     <>
       <ResultToolbar
         rs={rs}
-        editable={editable}
+        editable={source?.type === 'demo' || isReadOnly(source) ? { ok: false, pkIdx: [], reason: '连接为只读模式' } : editable}
         editing={editing}
-        dirty={edits.size > 0}
-        saving={saving}
+        dirty={dirty}
+        saving={locked || !!tab?.transaction}
+        onAdd={() => add()}
         onToggleEdit={toggleEdit}
         onSave={() => void saveEdits()}
       />
       <div className="results-body">
-        <ResultGrid rs={rs} editing={editing} edits={edits} pkSet={pkSet} locked={saving} onCellEdit={onCellEdit} />
+        <ResultGrid rs={view} editing={editing} edits={edits} pkSet={pkSet} locked={locked} onCellEdit={onCellEdit}
+          removed={removed} originalCount={rs.rows.length} onCopy={add} onPaste={paste}
+          onRemove={r => change(d => { if (d.removed.has(r)) d.removed.delete(r); else d.removed.add(r) })} />
       </div>
       <div className="grid-footer">
         <span><b>{fmtNum(rs.rowCount)}</b> 行</span>
         <span className="sep" />
         <span>耗时 <b>{fmtDuration(rs.durationMs)}</b></span>
         {rs.truncated && <><span className="sep" /><span style={{ color: 'var(--warn)' }}>结果已截断（可在偏好中调大行数上限）</span></>}
-        {rs.autoLimit !== undefined && <><span className="sep" /><span style={{ color: 'var(--text-3)' }} title="原语句未写 LIMIT，执行时按右上角行数上限自动附加">已自动附加 LIMIT {rs.autoLimit}</span></>}
-        {editing && <><span className="sep" /><span style={{ color: 'var(--accent-text)' }}>修改模式：双击单元格编辑值（主键列除外）</span></>}
-        {edits.size > 0 && <><span className="sep" /><span style={{ color: 'var(--warn)' }}>未保存 {edits.size} 处修改</span></>}
+        {page && <>
+          <button className="btn sm ghost" disabled={dirty || locked || !page.offset} onClick={() => load(page.offset - page.size)}>上一页</button>
+          <span title="建议使用唯一排序键 ORDER BY 保持分页顺序稳定">第 {page.offset / page.size + 1} 页 · 每页 {page.size} 行</span>
+          <button className="btn sm ghost" disabled={dirty || locked || !page.more} onClick={() => load(page.offset + page.size)}>下一页</button>
+          <button className="btn sm ghost" disabled={dirty || locked} onClick={() => load(page.offset)}>刷新</button>
+        </>}
+        {editing && <span>{tab?.transaction ? '请先结束事务再保存' : '双击编辑 · 右键复制行、删除或设为 NULL'}</span>}
+        {dirty && <span style={{ color: 'var(--warn)' }}>未保存 · {edits.size} 处编辑 / 新增 {added} / 删除 {removed.size}</span>}
         <span style={{ flex: 1 }} />
         <span style={{ color: 'var(--text-3)' }}>{rs.connName}{rs.schema ? ` / ${rs.schema}` : ''} · {fmtTime(rs.at)}</span>
       </div>
@@ -411,7 +322,7 @@ function ResultView({ tabId, rs }: { tabId: string; rs: ResultSet }) {
 }
 
 /* ---------------- 工具条：复制 / 导出 / 修改保存 ---------------- */
-function ResultToolbar({ rs, editable, editing, dirty, saving, onToggleEdit, onSave }: {
+function ResultToolbar({ rs, editable, editing, dirty, saving, onToggleEdit, onSave, onAdd }: {
   rs: ResultSet
   editable: Editability
   editing: boolean
@@ -419,6 +330,7 @@ function ResultToolbar({ rs, editable, editing, dirty, saving, onToggleEdit, onS
   saving: boolean
   onToggleEdit: () => void
   onSave: () => void
+  onAdd: () => void
 }) {
   const targetTable = resultTable(rs)
 
@@ -439,13 +351,14 @@ function ResultToolbar({ rs, editable, editing, dirty, saving, onToggleEdit, onS
           >
             <IconEdit /> {editing ? '退出修改' : '修改'}
           </button>
+          {editing && <button className="btn sm" disabled={saving} onClick={onAdd}>＋ 新增行</button>}
           <button
             className="btn sm ghost"
             onClick={onSave}
             disabled={!editing || !dirty || saving}
-            title="按主键生成 UPDATE 语句，保存已修改的单元格"
+            title="预览变更 SQL，确认后以事务保存"
           >
-            <IconSave /> {saving ? '保存中…' : '保存'}
+            <IconSave /> 预览保存
           </button>
         </>
       ) : (
@@ -458,17 +371,22 @@ function ResultToolbar({ rs, editable, editing, dirty, saving, onToggleEdit, onS
 }
 
 /* ---------------- 虚拟滚动网格（支持结果集编辑） ---------------- */
-function ResultGrid({ rs, editing, edits, pkSet, locked, onCellEdit }: {
+function ResultGrid({ rs, editing, edits, pkSet, locked, onCellEdit, removed, originalCount, onCopy, onRemove, onPaste }: {
   rs: ResultSet
   /** 是否处于修改模式 */
   editing: boolean
   /** 已修改单元格："行:列" -> 新值文本 */
-  edits: Map<string, string>
+  edits: Draft['edits']
+  originalCount: number
+  removed: Set<number>
+  onCopy: (r: number) => void
+  onRemove: (r: number) => void
+  onPaste: (r: number, c: number, text: string) => void
   /** 主键列下标集合（锁定不可编辑） */
   pkSet: Set<number>
   /** 保存进行中，禁止再编辑 */
   locked: boolean
-  onCellEdit: (r: number, c: number, text: string) => void
+  onCellEdit: (r: number, c: number, text: string | null) => void
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
@@ -487,6 +405,11 @@ function ResultGrid({ rs, editing, edits, pkSet, locked, onCellEdit }: {
   }, [])
 
   const total = rs.rows.length
+  const prevTotal = useRef(total)
+  useEffect(() => {
+    if (total > prevTotal.current && wrapRef.current) wrapRef.current.scrollTop = wrapRef.current.scrollHeight
+    prevTotal.current = total
+  }, [total])
   const start = Math.max(0, Math.floor(scrollTop / ROW_H) - OVERSCAN)
   const end = Math.min(total, Math.ceil((scrollTop + viewH) / ROW_H) + OVERSCAN)
   const visible = rs.rows.slice(start, end)
@@ -498,14 +421,21 @@ function ResultGrid({ rs, editing, edits, pkSet, locked, onCellEdit }: {
     const rowText = rs.columns.map((cc, idx) => `${cc.name}: ${valueToText(rs.rows[r]?.[idx])}`).join('\n')
 
     /* 单行 SQL 生成：INSERT 整行直接生成；UPDATE 需要主键定位（仅可编辑结果集携带主键） */
-    const insTable = resultTable(rs)
+    const insTable = r >= originalCount ? undefined : resultTable(rs)
     let updSql: string | null = null
-    if (pkSet.size && row && rs.columns[0]) {
+    if (r < originalCount && pkSet.size && row && rs.columns[0]) {
       const tbl = quoteTable(rs.columns[0].schema || rs.schema, rs.columns[0].table ?? '')
       try { updSql = buildUpdates(tbl, rs.columns, [row], Array.from(pkSet))[0] ?? null } catch { updSql = null }
     }
 
     return [
+      ...(editing && !locked ? [
+        { label: '复制为新行（不含主键）', disabled: removed.has(r) || row.some(v => v !== null && typeof v === 'object'), onClick: () => onCopy(r) },
+        { label: removed.has(r) ? '撤销删除' : '标记删除行', danger: !removed.has(r), onClick: () => onRemove(r) },
+        { label: '设为 NULL', disabled: !col.nullable || pkSet.has(c) || removed.has(r), onClick: () => onCellEdit(r, c, null) },
+        { label: '设为空字符串', disabled: pkSet.has(c) || removed.has(r), onClick: () => onCellEdit(r, c, '') },
+        { sep: true },
+      ] : []),
       { label: `复制值${col ? `（${col.name}）` : ''}`, icon: <IconCopy />, disabled: v === null, onClick: () => { void copyText(valueToText(v)).then((ok) => ok && toast.success('已复制单元格值')) } },
       { label: '复制整行（key: value）', icon: <IconCopy />, onClick: () => { void copyText(rowText).then((ok) => ok && toast.success('已复制整行')) } },
       { label: '复制整行（CSV）', icon: <IconCopy />, onClick: () => { void copyText(rs.rows[r].map((x) => valueToText(x)).join(',')).then((ok) => ok && toast.success('已复制整行')) } },
@@ -524,7 +454,12 @@ function ResultGrid({ rs, editing, edits, pkSet, locked, onCellEdit }: {
   }
 
   return (
-    <div className="grid-wrap" ref={wrapRef} onScroll={(e) => setScrollTop((e.target as HTMLDivElement).scrollTop)}>
+    <div className="grid-wrap" ref={wrapRef} tabIndex={0}
+      onPaste={e => {
+        if (!editing || locked || !sel || sel.c < 0 || cellEdit) return
+        e.preventDefault()
+        onPaste(sel.r, sel.c, e.clipboardData.getData('text/plain'))
+      }} onScroll={(e) => setScrollTop((e.target as HTMLDivElement).scrollTop)}>
       <table className="grid vgrid">
         <thead>
           <tr>
@@ -557,20 +492,21 @@ function ResultGrid({ rs, editing, edits, pkSet, locked, onCellEdit }: {
             const ri = start + vi
             const rowSel = sel?.r === ri
             return (
-              <tr key={ri} className={rowSel ? 'selected' : ''}>
+              <tr key={ri} className={removed.has(ri) ? 'pending-delete' : rowSel ? 'selected' : ''}>
                 <td
                   className="rownum"
                   onClick={() => setSel({ r: ri, c: -1 })}
-                >{ri + 1}</td>
+                >{ri >= originalCount ? '+' : ri + 1 + (rs.page?.offset ?? 0)}</td>
                 {row.map((v, ci) => {
                   const isSel = rowSel || (sel?.r === ri && sel?.c === ci)
-                  const isPk = pkSet.has(ci)
+                  const isPk = pkSet.has(ci) && ri < originalCount
                   const modified = edits.has(`${ri}:${ci}`)
                   const text = v === null || v === undefined ? 'NULL' : valueToText(v)
-                  const display = modified ? edits.get(`${ri}:${ci}`)! : text
-                  const canEdit = editing && !isPk && !locked
+                  const value = modified ? edits.get(`${ri}:${ci}`) : v
+                  const display = value === undefined ? 'DEFAULT' : valueToText(value)
+                  const canEdit = editing && !isPk && !locked && !removed.has(ri)
                   const cls = [
-                    v === null || v === undefined ? 'null' : isNumLike(v) ? 'num' : '',
+                    value == null ? 'null' : isNumLike(v) ? 'num' : '',
                     isSel && !rowSel ? 'selected' : '',
                     canEdit ? 'editable' : '',
                     isPk && editing ? 'pk-locked' : '',
@@ -590,8 +526,8 @@ function ResultGrid({ rs, editing, edits, pkSet, locked, onCellEdit }: {
                     >
                       {cellEdit && cellEdit.r === ri && cellEdit.c === ci ? (
                         <CellEditor
-                          initial={display}
-                          onCommit={(t) => { setCellEdit(null); onCellEdit(ri, ci, t) }}
+                          initial={value == null ? '' : display}
+                          onCommit={(t) => { setCellEdit(null); if (t || value != null) onCellEdit(ri, ci, t) }}
                           onCancel={() => setCellEdit(null)}
                         />
                       ) : clipCell(display)}
@@ -634,6 +570,7 @@ function CellEditor({ initial, onCommit, onCancel }: {
   }
 
   useEffect(() => {
+    settled.current = false
     ref.current?.focus()
     ref.current?.select()
     /* 虚拟滚动把行滚出视口时输入框被直接卸载，不触发 blur：

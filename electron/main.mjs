@@ -225,6 +225,12 @@ function createWindow() {
     },
   })
   if (saved?.maximized) win.maximize()
+  // 刷新、渲染进程崩溃和 macOS 关窗时释放所有标签页事务。
+  win.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) closeAllConns()
+  })
+  win.webContents.on('render-process-gone', closeAllConns)
+  win.on('closed', closeAllConns)
   win.once('ready-to-show', () => win.show())
 
   /* 外链一律走系统浏览器：新窗口（target=_blank）与站内跳转均拦截 */

@@ -2,7 +2,7 @@
  * （复用 bridge-core 的 mysql2 实现，直连 MySQL，无需任何桥接器）。
  * 元数据 SQL 与 WsAdapter 完全一致，仅传输层从 WebSocket 换成 Electron IPC。 */
 
-import type { ColumnMeta, ConnectionConfig, DriverAdapter, ExecResult, IndexMeta, TableMeta } from '../../core/types'
+import type { ColumnMeta, RowBatch, ConnectionConfig, DriverAdapter, ExecResult, IndexMeta, TableMeta } from '../../core/types'
 
 interface ErrInfo { code: number | string; message: string; fatal?: boolean }
 
@@ -36,32 +36,24 @@ export function hasDesktopBridge(): boolean {
 const CONNECT_TIMEOUT = 15_000
 const QUERY_TIMEOUT = 60_000
 
-/** 会话级断开的错误特征（主进程 mysql2 连接 fatal 被销毁后 rec 不存在） */
-/* 主进程连接失效（空闲半开连接 read ETIMEDOUT 等）触发自愈重连 */
-const SESSION_LOST = /尚未连接数据库|read ETIMEDOUT|ECONNRESET|EPIPE|PROTOCOL_CONNECTION_LOST|connection lost/i
-
 /** 标识符加反引号并转义 */
 const qi = (s: string) => '`' + s.replace(/`/g, '``') + '`'
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`${label}超时（${Math.round(ms / 1000)}s），数据库可能无响应`)), ms),
-    ),
-  ])
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label}超时（${Math.round(ms / 1000)}s），请核实执行结果`)), ms)
+    p.then(resolve, reject).finally(() => clearTimeout(timer))
+  })
 }
 
 export class IpcAdapter implements DriverAdapter {
   kind = 'desktop' as const
   private cfg: ConnectionConfig
-  private currentSchema: string | undefined
   /** 单连接串行队列：避免同一连接上「USE + 查询」交错（与 WsAdapter 同一策略） */
   private chain: Promise<unknown> = Promise.resolve()
 
   constructor(cfg: ConnectionConfig) {
     this.cfg = cfg
-    this.currentSchema = cfg.database
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -94,13 +86,11 @@ export class IpcAdapter implements DriverAdapter {
           user: this.cfg.user ?? 'root',
           password: this.cfg.password ?? '',
           database: this.cfg.database,
+          environment: this.cfg.environment, readOnly: this.cfg.readOnly,
         },
         '连接',
         CONNECT_TIMEOUT,
       )
-      /* 重连时主进程会按 cfg.database 重建连接：同步本地缓存，
-         避免旧值让后续 execute 误判「无需切库」 */
-      this.currentSchema = this.cfg.database
       return { serverVersion: res.serverVersion }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
@@ -119,34 +109,16 @@ export class IpcAdapter implements DriverAdapter {
     await this.call('close', { connId: this.cfg.id }, '断开')
   }
 
-  async execute(sql: string, schema?: string): Promise<ExecResult> {
-    return this.enqueue(async () => {
-      /* 切库由主进程在执行前完成（USE），仅在目标库变化时下发，减少往返 */
-      const switchTo = schema && schema !== this.currentSchema ? schema : undefined
-      if (switchTo) this.currentSchema = schema
-      try {
-        return await this.call<ExecResult>('query', { connId: this.cfg.id, sql, schema: switchTo }, '查询')
-      } catch (e) {
-        const err = e as { code?: number | string; message?: string }
-        const msg = err?.message ?? ''
-        /* 自愈一：主进程连接 fatal 被销毁（rec 不存在）→ 自动重连一次并重试 */
-        if (SESSION_LOST.test(msg)) {
-          await this.connect()
-          /* 重连后 currentSchema 已与 cfg.database 对齐，重新计算 switchTo */
-          const switchTo2 = schema && schema !== this.currentSchema ? schema : undefined
-          if (switchTo2) this.currentSchema = schema
-          return this.call<ExecResult>('query', { connId: this.cfg.id, sql, schema: switchTo2 }, '查询')
-        }
-        /* 自愈二：主进程连接被重建 / 用户 SQL 手动 USE 等导致本地缓存与服务端默认库不一致时，
-           切库被跳过会报 1046（No database selected）。此时强制带 schema 重发一次（主进程必执行 USE） */
-        const noDb = err?.code === 1046 || /no database selected/i.test(msg)
-        if (noDb && schema) {
-          this.currentSchema = schema
-          return this.call<ExecResult>('query', { connId: this.cfg.id, sql, schema }, '查询')
-        }
-        throw e
-      }
-    })
+  execute(sql: string, schema?: string, maxRows?: number): Promise<ExecResult> {
+    return this.enqueue(() => this.call<ExecResult>('query', { connId: this.cfg.id, sql, schema, maxRows }, '查询'))
+  }
+
+  cancel() {
+    return this.call<void>('cancel', { connId: this.cfg.id }, '停止查询', CONNECT_TIMEOUT)
+  }
+
+  saveRows(batch: RowBatch): Promise<void> {
+    return this.enqueue(() => this.call<void>('saveRows', { connId: this.cfg.id, ...batch }, '保存'))
   }
 
   async listSchemas(): Promise<string[]> {
@@ -233,7 +205,7 @@ export class IpcAdapter implements DriverAdapter {
   async getIndexes(schema: string, table: string): Promise<IndexMeta[]> {
     const esc = (s: string) => s.replace(/'/g, "''")
     const r = await this.execute(
-      `SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, COLUMN_NAME, SEQ_IN_INDEX
+      `SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, COLLATION
        FROM information_schema.STATISTICS
        WHERE TABLE_SCHEMA = '${esc(schema)}' AND TABLE_NAME = '${esc(table)}'
          AND INDEX_NAME <> 'PRIMARY'
@@ -241,8 +213,10 @@ export class IpcAdapter implements DriverAdapter {
     )
     const out: IndexMeta[] = []
     const byName = new Map<string, IndexMeta>()
+    // 混合函数索引不能只重建普通列，整条索引交给 SQL 编辑器处理。
+    const unsupported = new Set(r.rows.filter(row => row[3] == null || row[2] === 'SPATIAL').map(row => row[0]))
     for (const row of r.rows) {
-      if (row[3] == null) continue /* MySQL 8.0 函数索引行 COLUMN_NAME 为 null，跳过 */
+      if (unsupported.has(row[0])) continue /* MySQL 8.0 函数索引行 COLUMN_NAME 为 null，跳过 */
       const name = String(row[0])
       let ix = byName.get(name)
       if (!ix) {
@@ -254,7 +228,7 @@ export class IpcAdapter implements DriverAdapter {
         byName.set(name, ix)
         out.push(ix)
       }
-      ix.cols.push(String(row[3]))
+      ix.cols.push(String(row[3]) + (row[5] ? '(' + row[5] + ')' : '') + (row[6] === 'D' ? ' DESC' : ''))
     }
     return out
   }

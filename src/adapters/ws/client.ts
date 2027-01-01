@@ -1,8 +1,10 @@
 /* 浏览器端桥接客户端 —— 与内嵌 Vite 桥接器通信（WS 传 JSON，SQL 由桥接端的 mysql2 执行） */
 
-import type { ColumnMeta, ExecResult } from '../../core/types'
+import type { ExecResult, RowBatch } from '../../core/types'
 
 export interface MysqlConnectOpts {
+  environment?: string
+  readOnly?: boolean
   host: string
   port: number
   user: string
@@ -65,7 +67,11 @@ export class MysqlClient {
       this.onUnexpectedClose?.()
     }
 
-    const res = await this.call<{ serverVersion: string }>('connect', opts, CONNECT_TIMEOUT, '连接')
+    const res = await this.call<{ serverVersion: string; protocol?: number }>('connect', opts, CONNECT_TIMEOUT, '连接')
+    if (res.protocol !== 3) {
+      this.close()
+      throw new Error('桥接器版本过旧，请更新并重启 MySQL 桥接器')
+    }
     this.serverVersion = res.serverVersion
     return { serverVersion: this.serverVersion }
   }
@@ -75,10 +81,16 @@ export class MysqlClient {
     this.onUnexpectedClose = fn
   }
 
-  async query(sql: string): Promise<ExecResult> {
-    const d = await this.call<{
-      columns: ColumnMeta[]; rows: unknown[][]; rowCount: number; affected: number; info: string
-    }>('query', { sql }, QUERY_TIMEOUT, '查询')
+  cancel(): Promise<void> {
+    return this.call('cancel', {}, 15000, '停止查询')
+  }
+
+  saveRows(batch: RowBatch): Promise<void> {
+    return this.call('saveRows', batch, QUERY_TIMEOUT, '保存')
+  }
+
+  async query(sql: string, schema?: string, maxRows?: number): Promise<ExecResult> {
+    const d = await this.call<ExecResult>('query', { sql, schema, maxRows }, QUERY_TIMEOUT, '查询')
     return { ...d, serverVersion: this.serverVersion }
   }
 

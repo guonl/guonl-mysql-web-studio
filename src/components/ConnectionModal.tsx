@@ -1,3 +1,5 @@
+import { environments } from '../core/environment'
+import { isReadOnly } from '../../bridge/policy.mjs'
 /* 连接配置弹窗：新增 / 编辑数据库连接 */
 import { useMemo, useState } from 'react'
 import { useStore } from '../core/store'
@@ -21,6 +23,11 @@ export function ConnectionModal({ initial, onClose }: Props) {
     initial ? (IS_DESKTOP && initial.type === 'ws' ? 'desktop' : initial.type) : 'demo',
   )
   const [name, setName] = useState(initial?.name ?? '')
+  const [environment, setEnvironment] = useState(initial?.environment)
+  const [readOnly, setReadOnly] = useState(initial?.readOnly ?? false)
+  const [aiAccess, setAiAccess] = useState(initial?.aiAccess ?? 'confirm')
+  const production = environment === 'production'
+  const access = type === 'demo' ? {} : { environment, readOnly: production || readOnly, aiAccess }
   const [host, setHost] = useState(initial?.host ?? '127.0.0.1')
   const [port, setPort] = useState(String(initial?.port ?? 3306))
   const [user, setUser] = useState(initial?.user ?? 'root')
@@ -43,6 +50,7 @@ export function ConnectionModal({ initial, onClose }: Props) {
       if (!Number.isInteger(p) || p < 1 || p > 65535) { setErr('端口无效'); return }
     }
     const cfg: ConnectionConfig = {
+      ...access,
       id: initial?.id ?? uid('conn'),
       name: name.trim(),
       type,
@@ -55,6 +63,12 @@ export function ConnectionModal({ initial, onClose }: Props) {
       rememberPassword: isDemo ? undefined : remember,
       createdAt: initial?.createdAt ?? Date.now(),
     }
+    if (initial && useStore.getState().tabs.some(t => t.connId === initial.id && (t.running || t.transaction))) {
+      setErr('请先停止关联查询并结束事务，再修改连接')
+      return
+    }
+    if (initial && isReadOnly(initial) && !isDemo && !isReadOnly(cfg) &&
+      !window.confirm('将解除「' + initial.name + '」的只读保护，允许执行写入操作。确认变更？')) return
     upsertConnection(cfg)
     toast.success(initial ? '连接配置已更新' : '连接已添加')
     onClose()
@@ -70,6 +84,7 @@ export function ConnectionModal({ initial, onClose }: Props) {
     setErr('')
     // 独立临时 id，避免与已保存连接在桥接器 / 主进程侧串扰
     const cfg: ConnectionConfig = {
+      ...access,
       id: uid('conn-test'),
       name: name.trim() || '测试连接',
       type,
@@ -139,6 +154,24 @@ export function ConnectionModal({ initial, onClose }: Props) {
 
         {!isDemo && (
           <>
+            <label className="lbl" htmlFor="env">环境</label>
+            <div className="env-choices">
+              <select id="env" className={'select env-' + environment} value={environment ?? ''} onChange={e => {
+                setEnvironment((e.target.value || undefined) as ConnectionConfig['environment'])
+              }}>
+                <option value="">未标记</option>
+                {Object.entries(environments).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+              </select>
+              <label className="checkbox-row"><input type="checkbox" disabled={production} checked={production || readOnly} onChange={e => setReadOnly(e.target.checked)} />只读</label>
+              {production && <span className="env-tag env-production">生产环境强制只读</span>}
+            </div>
+            <label className="lbl" htmlFor="ai-access">AI 权限</label>
+            <select id="ai-access" className="select" value={production || readOnly ? (aiAccess === 'assist' ? 'assist' : 'read') : aiAccess}
+              onChange={e => setAiAccess(e.target.value as NonNullable<ConnectionConfig['aiAccess']>)}>
+              <option value="assist">仅建议 · 不调用数据库工具</option>
+              <option value="read">只读查询 · 禁止写入</option>
+              {!production && !readOnly && <option value="confirm">允许写入 · 逐条确认</option>}
+            </select>
             {!IS_DESKTOP && (
             <details className="adv-opt">
               <summary>高级选项（桥接地址通常无需修改）</summary>

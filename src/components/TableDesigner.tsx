@@ -42,6 +42,8 @@ export function TableDesigner({ connId, schema, table, onClose }: TableDesignerP
   const [loadErr, setLoadErr] = useState('')
 
   const [name, setName] = useState(table ?? '')
+  const source = useRef(useStore.getState().connections.find(c => c.id === connId))
+  const [origComment, setOrigComment] = useState(tableMeta?.comment ?? '')
   const [comment, setComment] = useState(tableMeta?.comment ?? '')
   /* 新建表选项 */
   const [engine, setEngine] = useState('InnoDB')
@@ -60,7 +62,7 @@ export function TableDesigner({ connId, schema, table, onClose }: TableDesignerP
       try {
         const st = useStore.getState()
         const c = st.connections.find((x) => x.id === connId)
-        if (!c) throw new Error('连接不存在')
+        if (!c || c !== source.current) throw new Error('连接已变更，请重新打开表设计器')
         const ad = await ensureConnected(c)
         const [cols, pk, tms] = await Promise.all([
           ad.getColumns(schema, table), ad.getPK(schema, table), ad.listTables(schema),
@@ -72,6 +74,7 @@ export function TableDesigner({ connId, schema, table, onClose }: TableDesignerP
         /* 表注释以服务器为准回填：meta 缓存可能尚未加载（初始 ''），
            直接保存会把 COMMENT='' 写进 ALTER 静默抹掉原注释 */
         const tm = tms.find((t) => t.name === table)
+        if (tm) setOrigComment(tm.comment ?? '')
         if (tm && !commentTouched.current) setComment(tm.comment ?? '')
         let idxs: IndexMeta[] = []
         try {
@@ -141,7 +144,7 @@ export function TableDesigner({ connId, schema, table, onClose }: TableDesignerP
         schema, table, newTable: name,
         origColumns: origCols, origPK,
         origIndexes, indexDrafts: idxDrafts,
-        origComment: tableMeta?.comment ?? '',
+        origComment,
         newComment: comment, drafts,
       })
     }
@@ -149,11 +152,7 @@ export function TableDesigner({ connId, schema, table, onClose }: TableDesignerP
       schema, table: name.trim() || 'table_name',
       drafts, indexDrafts: idxDrafts, comment, engine, charset, collate, ifNotExists,
     })
-  }, [drafts, table, name, origCols, origPK, origIndexes, idxDrafts, tableMeta, comment, engine, charset, collate, ifNotExists, schema])
-
-  /* onExecute 经弹窗异步触发，读 ref 取最新预览结果，避免闭包固化旧的 result.sql */
-  const resultRef = useRef(result)
-  resultRef.current = result
+  }, [drafts, table, name, origCols, origPK, origIndexes, idxDrafts, origComment, comment, engine, charset, collate, ifNotExists, schema])
 
   /* ---------------- 关闭守卫：有未保存修改时先确认 ---------------- */
   const handleClose = async () => {
@@ -193,17 +192,17 @@ export function TableDesigner({ connId, schema, table, onClose }: TableDesignerP
       onExecute: async () => {
         const st = useStore.getState()
         const c = st.connections.find((x) => x.id === connId)
-        if (!c) throw new Error('连接不存在')
+        if (!c || c !== source.current) throw new Error('连接已变更，请重新打开表设计器')
         const ad = await ensureConnected(c)
         const t0 = performance.now()
-        await ad.execute(resultRef.current.sql, schema)
+        await ad.execute(result.sql, schema)
         const durationMs = Math.round(performance.now() - t0)
         /* DDL 后刷新表 / 列缓存（刷新失败不阻塞保存） */
         try {
           st.setTables(connId, schema, await ad.listTables(schema))
           st.setColumns(connId, schema, n, await ad.getColumns(schema, n))
         } catch { /* ignore */ }
-        st.pushHistory({ sql: resultRef.current.sql, connId, connName: c.name, schema, ok: true, durationMs })
+        st.pushHistory({ sql: result.sql, connId, connName: c.name, schema, ok: true, durationMs })
         toast.success(table ? `表 ${n} 已更新` : `表 ${n} 已创建`)
         onClose()
       },

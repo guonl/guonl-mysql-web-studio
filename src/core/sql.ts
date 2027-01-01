@@ -1,5 +1,6 @@
 /* SQL 工具：语句拆分 / 格式化 / INSERT 生成 / CSV 导出 / 表名解析 */
 
+import { classifySql } from '../ai/agent/guard'
 import type { ColumnMeta } from './types'
 import { fmtDateTime, valueToText } from './utils'
 
@@ -31,10 +32,21 @@ export function quoteValue(v: unknown): string {
 
 /**
  * 按分号拆分 SQL 语句，正确跳过字符串、反引号标识符与注释。
- * 返回去掉空语句与行注释后的语句数组。
+ * 跳过独立注释与分隔符声明，保留语句的原始位置。
  */
-export function splitStatements(sql: string): string[] {
-  const out: string[] = []
+function statementRanges(sql: string) {
+  const out: { sql: string; from: number; to: number }[] = []
+  let from = 0
+  let delimiter = ';'
+  let hasCode = false
+  const emit = (to: number) => {
+    if (hasCode) {
+      out.push({ sql: cur.trim(), from, to })
+    }
+    cur = ''
+    hasCode = false
+    from = to
+  }
   let cur = ''
   let i = 0
   const n = sql.length
@@ -43,19 +55,30 @@ export function splitStatements(sql: string): string[] {
     const c = sql[i]
     const c2 = sql[i + 1]
     if (state === 'none') {
-      if (c === '-' && c2 === '-') { state = 'line'; cur += c + c2; i += 2; continue }
+      if (!hasCode && (i === 0 || sql[i - 1] === '\n')) {
+        const command = /^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*\r?(?:\n|$)/i.exec(sql.slice(i))
+        if (command) {
+          delimiter = command[1]
+          i += command[0].length
+          from = i
+          continue
+        }
+      }
+      if (sql.startsWith(delimiter, i)) {
+        i += delimiter.length
+        emit(i)
+        continue
+      }
+      if (c === '-' && c2 === '-' && /\s/.test(sql[i+2] ?? '')) { state = 'line'; cur += c + c2; i += 2; continue }
       if (c === '#') { state = 'line'; cur += c; i++; continue }
-      if (c === '/' && c2 === '*') { state = 'block'; cur += c + c2; i += 2; continue }
+      if (c === '/' && c2 === '*') {
+        if (sql[i + 2] === '!') hasCode = true
+        state = 'block'; cur += c + c2; i += 2; continue
+      }
+      if (!/\s/.test(c)) hasCode = true
       if (c === "'") { state = 'sq'; cur += c; i++; continue }
       if (c === '"') { state = 'dq'; cur += c; i++; continue }
       if (c === '`') { state = 'bt'; cur += c; i++; continue }
-      if (c === ';') {
-        const s = cur.trim()
-        if (s) out.push(s)
-        cur = ''
-        i++
-        continue
-      }
       cur += c
       i++
       continue
@@ -82,15 +105,20 @@ export function splitStatements(sql: string): string[] {
     }
     i++
   }
-  const tail = cur.trim()
-  if (tail) out.push(tail)
+  emit(n)
   return out
 }
 
-/** 语句是否为只读查询（粗略判断，供 UI 提示） */
+export function splitStatements(sql: string): string[] {
+  return statementRanges(sql).map(s => s.sql)
+}
+
+export function currentStatement(sql: string, cursor: number): string {
+  return statementRanges(sql).find(s => cursor >= s.from && cursor <= s.to)?.sql ?? ''
+}
+
 export function isReadOnlySql(sql: string): boolean {
-  const s = sql.replace(/^\s*(?:\/\*[\s\S]*?\*\/|--[^\n]*\n?|#)/g, '').trim()
-  return /^(SELECT|SHOW|DESC|R?DESCRIBE|EXPLAIN|USE|SET|WITH)\b/i.test(s)
+  return classifySql(sql).level === 0
 }
 
 const MAJOR_KEYWORDS = new Set([
@@ -218,7 +246,7 @@ function tokenize(s: string): string[] {
     /* 空白（含换行）作为词分隔符 */
     if (c === ' ' || c === '\n' || c === '\r' || c === '\t' || c === '\f') { i++; continue }
     /* 行注释 -- / #：整体转成块注释 token 保留（压平/换行不会吞掉语句） */
-    if (c === '-' && c2 === '-') {
+    if (c === '-' && c2 === '-' && /\s/.test(s[i+2] ?? '')) {
       let j = i + 2
       while (j < n && s[j] !== '\n') j++
       const body = s.slice(i + 2, j).trim()
@@ -308,16 +336,18 @@ export function buildUpdates(
   rows: unknown[][],
   pkIdx: number[],
 ): string[] {
+  const valueSql = (col: ColumnMeta, value: unknown) =>
+    value == null || !isNumericType(col.type) ? quoteValue(value) : cellLiteral(col, valueToText(value))
   const pkSet = new Set(pkIdx)
   return rows.map((row) => {
     const where = pkIdx.map((pi) => {
       const pk = columns[pi]
       const v = row[pi]
       if (v === null || v === undefined) throw new Error(`主键「${pk.name}」为 NULL，无法定位记录`)
-      return `${quoteIdent(pk.orgName ?? pk.name)} = ${cellLiteral(pk, valueToText(v))}`
+      return `${quoteIdent(pk.orgName ?? pk.name)} = ${valueSql(pk, v)}`
     })
     const sets = columns
-      .map((col, ci) => (pkSet.has(ci) ? null : `${quoteIdent(col.orgName ?? col.name)} = ${cellLiteral(col, valueToText(row[ci]))}`))
+      .map((col, ci) => (pkSet.has(ci) ? null : `${quoteIdent(col.orgName ?? col.name)} = ${valueSql(col, row[ci])}`))
       .filter((s): s is string => s !== null)
     if (!sets.length) throw new Error('结果集只有主键列，没有可更新的字段')
     return `UPDATE ${table} SET ${sets.join(', ')} WHERE ${where.join(' AND ')};`
@@ -366,7 +396,16 @@ export function isQueryStatement(sql: string): boolean {
   const first = tokenize(sql).find((t) => !t.startsWith('/*'))
   if (!first) return false
   const up = first.toUpperCase()
-  return up === 'SELECT' || up === 'WITH' || up === 'TABLE'
+  if (up !== 'WITH') return up === 'SELECT' || up === 'TABLE'
+  let depth = 0
+  for (const token of tokenize(sql)) {
+    if (token === '(') depth++
+    else if (token === ')') depth--
+    else if (!depth && /^(select|table|update|delete|insert|replace)$/i.test(token)) {
+      return /^(select|table)$/i.test(token)
+    }
+  }
+  return false
 }
 
 /** 检测语句顶层（括号深度 0）是否已有 LIMIT 子句——子查询内的 LIMIT 不算 */
@@ -382,14 +421,15 @@ export function hasTopLevelLimit(sql: string): boolean {
 }
 
 /** 给查询语句附加 LIMIT n：尾部若是 FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE，LIMIT 需插在其前 */
-export function appendLimit(sql: string, n: number): string {
+export function appendLimit(sql: string, n: number, offset = 0): string {
+  const limit = 'LIMIT ' + n + (offset ? ' OFFSET ' + offset : '')
   const s = sql.replace(/;\s*$/, '').trimEnd()
   const tail = s.match(/\s(FOR\s+(?:UPDATE|SHARE)|LOCK\s+IN\s+SHARE\s+MODE)\s*$/i)
   if (tail) {
     const head = s.slice(0, s.length - tail[0].length).trimEnd()
-    return `${head}\nLIMIT ${n} ${tail[1].toUpperCase()}`
+    return `${head}\n${limit} ${tail[1].toUpperCase()}`
   }
-  return `${s}\nLIMIT ${n}`
+  return `${s}\n${limit}`
 }
 
 /* ---------------- 结果集单元格编辑（值文本 ↔ SQL 字面量） ---------------- */
@@ -411,9 +451,12 @@ export function cellLiteral(col: ColumnMeta, text: string): string {
   if (text.trim().toUpperCase() === 'NULL') return 'NULL'
   if (isNumericType(col.type)) {
     if (text.trim() === '') return 'NULL'
-    const n = Number(text)
-    if (!Number.isFinite(n)) throw new Error(`「${col.name}」需要数字，当前输入："${text}"`)
-    return String(n)
+    const raw = text.trim()
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) || !Number.isFinite(Number(raw))) {
+      throw new Error(`「${col.name}」需要数字，当前输入："${text}"`)
+    }
+    if (/^bigint/i.test(col.type) && !/^[+-]?\d+$/.test(raw)) throw new Error(`「${col.name}」需要整数`)
+    return raw
   }
   if (text === '' && col.nullable) return 'NULL'
   return quoteValue(text)
@@ -422,7 +465,11 @@ export function cellLiteral(col: ColumnMeta, text: string): string {
 /** 保存成功后把编辑文本解析回本地行数据（供结果集回显） */
 export function parseCellValue(col: ColumnMeta, text: string): unknown {
   if (text.trim().toUpperCase() === 'NULL') return null
-  if (isNumericType(col.type)) return text.trim() === '' ? null : Number(text)
+  if (isNumericType(col.type)) {
+    const raw = cellLiteral(col, text)
+    if (raw === 'NULL') return null
+    return /^(bigint|decimal|numeric)/i.test(col.type) ? raw : Number(raw)
+  }
   if (text === '' && col.nullable) return null
   return text
 }

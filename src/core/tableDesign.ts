@@ -103,9 +103,9 @@ export function idxColsLiteral(cols: string): string {
     .filter(Boolean)
     .map((t) => {
       if (t.startsWith('(')) return t
-      const m = /^([^(]+?)\s*(\(\s*\d+\s*\))?$/.exec(t)
+      const m = /^([^(]+?)\s*(\(\s*\d+\s*\))?(\s+(?:ASC|DESC))?$/i.exec(t)
       if (!m) return t
-      return `${quoteIdent(m[1].trim())}${m[2] ?? ''}`
+      return `${quoteIdent(m[1].trim())}${m[2] ?? ''}${m[3] ?? ''}`
     })
     .join(', ')
 }
@@ -145,18 +145,23 @@ export function formatDefaultValue(raw: string, type: string): string {
   return quoteValue(s)
 }
 
-/** 归一化类型比较（忽略大小写与多余空白） */
-const normType = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase()
-
 /**
  * 生成完整列定义子串（列名 + 类型 + … + COMMENT），MODIFY / CHANGE / ADD 共用。
  * 注意：MODIFY 不写 DEFAULT / COMMENT 会清掉原值，因此这两项总是显式输出。
- * 不写列级 CHARACTER SET / COLLATE：跟随表默认字符集即可（与 Navicat 默认行为一致）。
+ * 保留服务器返回的列级字符集、排序规则和自动更新时间。
  */
 export function buildColumnDef(c: ColumnDraft): string {
   const parts: string[] = [quoteIdent(c.name.trim()), fullType(c) || 'varchar(255)']
+  const orig = c.orig
+  if (orig?.charset && /^(?:char|varchar|text|tinytext|mediumtext|longtext|enum|set)$/i.test(c.type)) {
+    parts.push('CHARACTER SET ' + orig.charset)
+    if (orig.collation) parts.push('COLLATE ' + orig.collation)
+  }
   parts.push(c.notNull ? 'NOT NULL' : 'NULL')
-  if (c.hasDefault) parts.push(`DEFAULT ${formatDefaultValue(c.defaultValue, fullType(c))}`)
+  if (c.hasDefault) parts.push('DEFAULT ' + defaultSql(c))
+  const update = orig?.extra?.match(/on update current_timestamp(?:\(\d*\))?/i)
+  if (update && /^(timestamp|datetime)$/i.test(c.type)) parts.push(update[0])
+  if (/\binvisible\b/i.test(orig?.extra ?? '')) parts.push('INVISIBLE')
   if (c.autoInc) parts.push('AUTO_INCREMENT')
   parts.push(`COMMENT ${quoteValue(c.comment ?? '')}`)
   return parts.join(' ')
@@ -169,7 +174,7 @@ export function columnChanged(d: ColumnDraft): boolean {
   const o = d.orig
   if (!o) return true
   if (d.name.trim() !== o.name) return true
-  if (fullType(d) !== normType(o.type)) return true
+  if (fullType(d) !== fullType(draftFromColumn(o, d.id))) return true
   if (d.notNull !== !o.nullable) return true
   if (defaultSql(d) !== defaultSqlOf(o)) return true
   if (d.autoInc !== /auto_increment/i.test(o.extra ?? '')) return true
@@ -177,15 +182,25 @@ export function columnChanged(d: ColumnDraft): boolean {
   return false
 }
 
-const defaultSql = (d: ColumnDraft) => (d.hasDefault ? formatDefaultValue(d.defaultValue, fullType(d)) : null)
-const defaultSqlOf = (o: ColumnMeta) => (o.defaultValue == null ? null : formatDefaultValue(o.defaultValue, o.type))
+function defaultSql(d: ColumnDraft): string | null {
+  if (!d.hasDefault) return null
+  const o = d.orig
+  if (o && d.defaultValue === o.defaultValue && d.type === parseTypeDef(o.type).base) {
+    if (/DEFAULT_GENERATED/i.test(o.extra ?? '')) {
+      return CURRENT_TS.test(d.defaultValue) ? d.defaultValue : '(' + d.defaultValue + ')'
+    }
+    if (o.charset || /^(char|varchar|enum|set|.*text|binary|varbinary)$/i.test(d.type)) return quoteValue(d.defaultValue)
+  }
+  return formatDefaultValue(d.defaultValue, fullType(d))
+}
+const defaultSqlOf = (o: ColumnMeta) => (defaultSql(draftFromColumn(o, '')))
 
 /** 变更点摘要（中文，供预览提示），如「（类型、默认值）」 */
 export function diffBrief(d: ColumnDraft): string {
   const o = d.orig
   if (!o) return ''
   const bits: string[] = []
-  if (fullType(d) !== normType(o.type)) bits.push('类型')
+  if (fullType(d) !== fullType(draftFromColumn(o, d.id))) bits.push('类型')
   if (d.notNull !== !o.nullable) bits.push(d.notNull ? '改为非空' : '改为可空')
   if (defaultSql(d) !== defaultSqlOf(o)) bits.push('默认值')
   if (d.autoInc !== /auto_increment/i.test(o.extra ?? '')) bits.push('自增')
@@ -230,8 +245,12 @@ export function designAlterSql(input: AlterDesignInput): DesignSqlResult {
   const q = quoteIdent
 
   /* 主键变更 */
-  const newPK = drafts.filter((d) => d.pk && d.name.trim()).map((d) => d.name.trim())
-  const pkChanged = !seqEq(origPK, newPK)
+  // 主键顺序由索引定义决定，独立于列的物理顺序。重命名列由 MySQL 同步更新索引。
+  const selected = drafts.filter(d => d.pk && d.name.trim())
+  const kept = origPK.map(name => selected.find(d => d.orig?.name === name)).filter((d): d is ColumnDraft => !!d)
+  const added = selected.filter(d => !kept.includes(d))
+  const newPK = [...kept, ...added].map(d => d.name.trim())
+  const pkChanged = kept.length !== origPK.length || added.length > 0
   if (pkChanged && origPK.length) {
     clauses.push('DROP PRIMARY KEY')
     changes.push('删除主键')
@@ -261,11 +280,11 @@ export function designAlterSql(input: AlterDesignInput): DesignSqlResult {
 
   /* 改动既有列的定义（改名用 CHANGE；位置统一在重排步骤处理） */
   for (const d of drafts) {
-    if (!d.orig || !columnChanged(d)) continue
+    if (!d.orig || d.generated || !columnChanged(d)) continue
     const newName = d.name.trim()
     const renamed = d.orig.name !== newName
     const def = buildColumnDef(d)
-    clauses.push(renamed ? `CHANGE COLUMN ${q(d.orig.name)} ${def}` : `MODIFY COLUMN ${def}`)
+    if (renamed) clauses.push(`CHANGE COLUMN ${q(d.orig.name)} ${def}`)
     changes.push(`修改列 ${renamed ? `${d.orig.name} → ${newName}` : newName}${diffBrief(d)}`)
   }
 
@@ -294,6 +313,7 @@ export function designAlterSql(input: AlterDesignInput): DesignSqlResult {
     })
   } else {
     for (const d of drafts) {
+      if (d.orig && !d.generated && d.orig.name === d.name.trim() && columnChanged(d)) clauses.push(`MODIFY COLUMN ${buildColumnDef(d)}`)
       if (!d.orig) {
         clauses.push(`ADD COLUMN ${buildColumnDef(d)}`)
         changes.push(`新增列 ${d.name.trim() || '(未命名)'}`)
@@ -429,7 +449,7 @@ export function validateIndexDrafts(drafts: IndexDraft[], colNames: string[]): s
       const t = part.trim()
       if (!t) return `${row}（${n}）：索引列存在空段，请检查逗号`
       if (t.startsWith('(')) continue // 表达式索引（MySQL 8.0 函数索引）原样透传，不做列名校验
-      const m = /^([^(]+?)\s*(\(\s*\d+\s*\))?$/.exec(t)
+      const m = /^([^(]+?)\s*(\(\s*\d+\s*\))?(\s+(?:ASC|DESC))?$/i.exec(t)
       const cn = (m?.[1] ?? t).trim().replace(/^`|`$/g, '')
       if (!colSet.has(cn.toLowerCase())) return `${row}（${n}）：索引列「${cn}」不存在于列网格`
     }

@@ -1,3 +1,4 @@
+import { environmentLabel, aiMode, aiLabels } from '../core/environment'
 /* AI 提示词：系统提示词组装 + 当前连接上下文注入 + @表名 DDL 解析
  *
  * 原则：上下文按需最小化 —— 表清单最多 50 条（只给名称/类型/注释），
@@ -10,12 +11,14 @@ import type { TableMeta } from '../core/types'
 
 const MAX_TABLES_IN_PROMPT = 50
 
-/** 当前连接/Schema 上下文（无可用连接返回 null），按优先级：
- *  1. 全局活动 Schema——左侧树最后打开 / 右键「设为活动 Schema」的库（连接在线时），AI 跟随浏览焦点；
- *  2. 活动查询标签页绑定的连接；
- *  3. 回退第一个在线连接——真实连接优先于演示库（演示库是自动连接的引导场景） */
+/* 优先使用活动标签页，未绑定时才采用显式选择的在线 Schema。 */
 export function activeCtx(): { connId: string; connName: string; schema?: string } | null {
   const st = useStore.getState()
+  const tab = st.tabs.find((t) => t.id === st.activeTabId)
+  const bound = tab?.connId ? st.connections.find((c) => c.id === tab.connId) : undefined
+  if (bound) {
+    return { connId: bound.id, connName: bound.name, schema: tab?.schema ?? bound.database }
+  }
   const ref = st.activeSchemaRef
   if (ref) {
     const cfg = st.connections.find((c) => c.id === ref.connId)
@@ -23,16 +26,7 @@ export function activeCtx(): { connId: string; connName: string; schema?: string
       return { connId: cfg.id, connName: cfg.name, schema: ref.schema || cfg.database }
     }
   }
-  const tab = st.tabs.find((t) => t.id === st.activeTabId)
-  const bound = tab?.connId ? st.connections.find((c) => c.id === tab.connId) : undefined
-  if (bound) {
-    return { connId: bound.id, connName: bound.name, schema: tab?.schema ?? bound.database }
-  }
-  const cfg = st.connections.find((c) => st.runtime[c.id]?.status === 'connected' && c.type !== 'demo')
-    ?? st.connections.find((c) => st.runtime[c.id]?.status === 'connected')
-  if (!cfg) return null
-  const schema = st.runtime[cfg.id]?.currentSchema ?? cfg.database
-  return { connId: cfg.id, connName: cfg.name, schema }
+  return null
 }
 
 /** 重查当前连接的元数据并更新上下文缓存：Schema 列表 + 活动 Schema 的表清单。
@@ -41,7 +35,7 @@ export async function refreshActiveContext(): Promise<void> {
   const ctx = activeCtx()
   if (!ctx) return
   const cfg = useStore.getState().connections.find((c) => c.id === ctx.connId)
-  const ad = cfg ? getAdapter(cfg) : undefined
+  const ad = cfg && aiMode(cfg) !== 'assist' ? getAdapter(cfg) : undefined
   if (!ad) return
   const [schemas, tables] = await Promise.allSettled([
     ad.listSchemas(),
@@ -100,7 +94,7 @@ export async function fetchAtTableDdl(text: string): Promise<string> {
   const ctx = activeCtx()
   if (!ctx) return ''
   const cfg = useStore.getState().connections.find((c) => c.id === ctx.connId)
-  const ad = cfg ? getAdapter(cfg) : undefined
+  const ad = cfg && aiMode(cfg) !== 'assist' ? getAdapter(cfg) : undefined
   if (!ad) return ''
   const parts: string[] = []
   for (const ref of refs) {
@@ -151,6 +145,9 @@ export async function buildSystemPrompt(): Promise<string> {
     return lines.join('\n')
   }
 
+  const cfg = st.connections.find(c => c.id === ctx.connId)
+  if (cfg) lines.push('环境：' + environmentLabel(cfg) + '。AI 权限：' + aiLabels[aiMode(cfg)] + '。')
+  if (cfg?.environment === 'production') lines.push('生产环境不返回业务数据样本，不得编造数据。')
   const meta = st.meta[ctx.connId]
   lines.push(
     '',

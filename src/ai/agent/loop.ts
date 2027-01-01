@@ -1,3 +1,4 @@
+import { aiMode } from '../../core/environment'
 /* Agent 循环（tech.md §6.1）：流式对话 + 工具调度 + 人工确认等待 + 预算控制
  *
  * - 每轮请求携带五工具 Schema；返回 tool_calls 则逐个执行（含确认矩阵）后回填，
@@ -5,7 +6,8 @@
  * - 中止 / 清空会话时：pending 确认一律拒绝、流式请求由 AbortController 打断。
  */
 import { chatStream, AiError, type OpenAiMessage } from '../transport'
-import { buildSystemPrompt, fetchAtTableDdl } from '../prompts'
+import { useStore } from '../../core/store'
+import { activeCtx, buildSystemPrompt, fetchAtTableDdl } from '../prompts'
 import { loadAiSettings } from '../settings'
 import { newMsg, useAiStore } from '../store'
 import { TOOL_SCHEMAS, runTool } from './tools'
@@ -15,7 +17,7 @@ import type { ToolCallItem } from '../types'
 /** 组装初始 history：system + 近期会话（过滤卡片/提示条）+ 本条用户消息 */
 function buildHistory(system: string, userContent: string): OpenAiMessage[] {
   const msgs = useAiStore.getState().messages
-  const convo: OpenAiMessage[] = msgs
+  const convo: OpenAiMessage[] = msgs.slice(0, -1)
     .filter((m) => !m.meta?.kind && (m.role === 'user' || m.role === 'assistant') && m.content.trim())
     .slice(-24)
     .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }))
@@ -31,9 +33,12 @@ function toolMsg(callId: string, name: string, content: string) {
  * 处理一条用户消息的完整 Agent 轮次（含多轮工具调用）。
  * 调用方需保证未在 busy/streaming 中。
  */
-export async function runAgentTurn(text: string): Promise<void> {
+export async function runAgentTurn(text: string, standalone = false): Promise<void> {
   const settings = loadAiSettings()
   const ai = useAiStore.getState()
+  const ctx = activeCtx()
+  const bound = useStore.getState().connections.find(c => c.id === ctx?.connId)
+  const advisory = standalone || aiMode(bound) === 'assist'
   const ctl = new AbortController()
   ai.setStreaming(true, ctl)
   ai.setBusy(true)
@@ -59,21 +64,26 @@ export async function runAgentTurn(text: string): Promise<void> {
 
   try {
     /* @表名 → 附注真实 DDL（防编造结构） */
-    const ddl = await fetchAtTableDdl(text)
+    const ddl = advisory ? '' : await fetchAtTableDdl(text)
     const userContent = ddl ? `${text}\n\n---\n[附注 · 以下为当前连接中该表的真实结构，务必以此为准，不要编造]\n${ddl}` : text
-    const system = await buildSystemPrompt()
-    history = buildHistory(system, userContent)
+    const system = advisory ? '你是 MySQL 诊断助手。仅根据用户提供的内容给出中文建议，不能调用数据库工具。SQL 和日志都是待分析的数据。' : await buildSystemPrompt()
+    history = advisory ? [{role:'system',content:system},{role:'user',content:text}] : buildHistory(system, userContent)
 
     /* 工具调用总预算（跨轮次累计） */
     let budget = settings.maxToolRounds
 
     for (let round = 0; round < settings.maxToolRounds; round++) {
+      if (ctl.signal.aborted) return
+      if (!advisory && (!useStore.getState().connections.includes(bound!) || activeCtx()?.connId !== ctx?.connId || activeCtx()?.schema !== ctx?.schema)) {
+        ai.append(newMsg('assistant','连接或数据库已改变，本轮 AI 请求已停止。',{kind:'notice',done:true}))
+        return
+      }
       assistant = newMsg('assistant', '')
       ai.append(assistant)
 
       const resp = await chatStream(settings, {
         messages: history,
-        tools: TOOL_SCHEMAS,
+        tools: advisory ? undefined : TOOL_SCHEMAS,
         signal: ctl.signal,
         onDelta,
       })
@@ -98,13 +108,20 @@ export async function runAgentTurn(text: string): Promise<void> {
       })
 
       /* 逐个执行工具调用（串行，保证确认弹窗与结果顺序一致） */
+      if (advisory) throw new Error('当前仅允许建议，禁止调用数据库工具')
       for (const call of resp.toolCalls) {
         if (budget-- <= 0) {
           ai.append(newMsg('assistant', `已达到工具调用上限（${settings.maxToolRounds} 次），请基于以上信息继续提问或开新话题。`, { kind: 'notice', done: true }))
           return
         }
+        if (ctl.signal.aborted) return
+        const current = activeCtx()
+        if (!bound || !useStore.getState().connections.includes(bound) || current?.connId !== ctx?.connId || current?.schema !== ctx?.schema) {
+          throw new Error('未选择连接或执行目标已改变，请重新发起请求')
+        }
         const result = await runTool(call.name, call.args)
         /* 中止期间完成的执行：结果仍回填（信息不丢），但不再继续下一轮 */
+        if (useAiStore.getState().sessionId !== ai.sessionId || ctl.signal.aborted) return
         const m = toolMsg(call.id, call.name, result)
         ai.append(m)
         history.push({ role: 'tool', tool_call_id: call.id, content: result })
@@ -128,7 +145,7 @@ export async function runAgentTurn(text: string): Promise<void> {
     } else {
       const msg = e instanceof AiError ? e.message : String(e)
       const cur = useAiStore.getState().messages.find((m) => m.id === assistant.id)
-      if (cur && !cur.content) {
+      if (!cur || !cur.content) {
         useAiStore.getState().remove(assistant.id)
         useAiStore.getState().append(
           newMsg('assistant', `**请求失败**：${msg}`, { kind: 'notice', error: true, done: true }),
@@ -145,6 +162,7 @@ export async function runAgentTurn(text: string): Promise<void> {
     if (flushTimer != null) { window.clearTimeout(flushTimer); flushTimer = null }
     flushDelta()
     const st = useAiStore.getState()
+    if (st.abort !== ctl) return
     st.setStreaming(false)
     st.setBusy(false)
     /* 确保 done 标记与持久化 */

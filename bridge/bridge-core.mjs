@@ -1,3 +1,5 @@
+import { isReadOnly, assertReadable } from './policy.mjs'
+import { cancelQuery, enqueue, querySession, saveRows } from './session.mjs'
 /**
  * MySQL 桥接核心（Web 与 Chrome 插件两种模式共用的实现）
  *
@@ -86,14 +88,21 @@ async function enrichComments(conn, cols) {
     return `('${qesc(s)}', '${qesc(t)}')`
   })
   const [crows] = await conn.query(
-    `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_COMMENT
+    `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_COMMENT, COLUMN_KEY
      FROM information_schema.COLUMNS
      WHERE (TABLE_SCHEMA, TABLE_NAME) IN (${pairs.join(', ')})`,
   )
+  const primary = new Map()
+  for (const [schema, table, name, , key] of crows) {
+    const id = schema + '\0' + table
+    if (!primary.has(id)) primary.set(id, [])
+    if (key === 'PRI') primary.get(id).push(name)
+  }
   const cmap = new Map()
   for (const r of crows) cmap.set(`${r[0]}\u0000${r[1]}\u0000${r[2]}`, String(r[3] ?? ''))
   for (const c of cols) {
     if (c.schema && c.table && c.orgName) {
+      c.primaryKey = primary.get(c.schema + '\0' + c.table)
       c.comment = cmap.get(`${c.schema}\u0000${c.table}\u0000${c.orgName}`) || ''
     }
   }
@@ -108,6 +117,7 @@ function toWireColumn(c) {
     type: c.type,
     nullable: c.nullable,
     key: c.key,
+    primaryKey: c.primaryKey,
     comment: c.comment || '',
     /* 结果集编辑需要定位来源表（按主键生成 UPDATE） */
     table: c.table || '',
@@ -116,7 +126,7 @@ function toWireColumn(c) {
 }
 
 /** 建立 mysql2 连接并完成版本探测（WS 桥与桌面端共用） */
-export async function createMysqlConn({ host = '127.0.0.1', port = 3306, user = 'root', password = '', database } = {}) {
+export async function createMysqlConn({ host = '127.0.0.1', port = 3306, user = 'root', password = '', database, environment, readOnly } = {}) {
   const conn = await mysql.createConnection({
     host,
     port: Number(port),
@@ -125,16 +135,25 @@ export async function createMysqlConn({ host = '127.0.0.1', port = 3306, user = 
     database: database || undefined,
     connectTimeout: 10_000,
     charset: 'utf8mb4',
+    supportBigNumbers: true,
+    bigNumberStrings: true,
     dateStrings: true, // 日期按字符串返回，避免时区歧义
     rowsAsArray: true, // 与前端 ExecResult.rows: unknown[][] 对齐
     /* TCP keepalive：空闲一段时间后中间 NAT/防火墙会悄悄丢弃映射，
        下一次查询写进半开连接只能等 read ETIMEDOUT；keepalive 维持链路活性 */
-    enableKeepalive: true,
-    keepaliveInitialDelay: 30_000,
+    enableKeepAlive: true,
+    keepAliveInitialDelay: 30_000,
   })
-  const [vrows] = await conn.query('SELECT VERSION()')
-  const serverVersion = Array.isArray(vrows?.[0]) ? String(vrows[0][0]) : ''
-  return { conn, serverVersion }
+  // 空闲时的致命错误没有在途 query 接收，留给下一条命令走重连流程。
+  conn.on('error', err => log('MySQL 连接异常', err.code))
+  try {
+    if (isReadOnly({ environment, readOnly })) await conn.query('SET SESSION TRANSACTION READ ONLY')
+    const [vrows] = await conn.query('SELECT VERSION()')
+    return { conn, serverVersion: String(vrows[0][0]) }
+  } catch (err) {
+    conn.destroy()
+    throw err
+  }
 }
 
 /** 连接已死亡（空闲被服务器/NAT 掐断、进程崩溃等）判定；WS 桥与桌面端共用 */
@@ -145,18 +164,49 @@ export function isDeadConnError(e) {
     || /read ETIMEDOUT|connection lost/i.test(String(e?.message ?? ''))
 }
 
-/** 只读语句判定：连接失效自动重连后，仅对只读语句透明重试（写语句无法确认是否已在服务器执行过） */
-function isReadOnlySql(sql) {
-  return /^\s*(SELECT|SHOW|DESC|DESCRIBE|EXPLAIN|WITH)\b/i.test(sql)
+export const mysqlDriver = { connect: createMysqlConn, execute: execQueryOnConn, isDead: isDeadConnError }
+
+function readBounded(connection, sql, maxRows) {
+  // 流式模式下 mysql2 会把断线错误直接发给连接，已关闭时甚至在 query 返回前同步发出。
+  let fail
+  return new Promise((resolve, reject) => {
+    fail = reject
+    connection.once('error', fail)
+    connection.once('end', onEnd)
+    let fields, header
+    const rows = []
+    let truncated = false
+    const query = connection.query(sql)
+    query.on('fields', columns => { if (!fields) fields = columns })
+    query.on('result', (row, index) => {
+      if (!Array.isArray(row)) { header = row; return }
+      if (index > 0 || rows.length >= maxRows) { truncated = true; return }
+      rows.push(row)
+    })
+    query.on('error', reject)
+    query.on('end', () => resolve([fields ? rows : header, fields, truncated]))
+  }).finally(() => {
+    connection.off('error', fail)
+    connection.off('end', onEnd)
+  })
+
+  function onEnd() {
+    fail(Object.assign(new Error('连接已断开'), { fatal: true }))
+  }
 }
 
 /** 在既有连接上执行单条 SQL，整理为前端 ExecResult 形状（WS 桥与桌面端共用） */
-export async function execQueryOnConn(conn, sql) {
-  const [rows, fields] = await conn.query(sql)
+export async function execQueryOnConn(conn, sql, maxRows) {
+  // 用户查询按行消费，显式大 LIMIT 也不将全部记录留在内存或发送给渲染进程。
+  const bounded = Number.isSafeInteger(maxRows) && maxRows > 0 && conn.connection
+  const [rows, fields, truncated] = bounded
+    ? await readBounded(conn.connection, sql, Math.min(maxRows, 20001))
+    : await conn.query(sql)
   const isResultSet = Array.isArray(rows) && Array.isArray(fields)
   if (!isResultSet) {
     return {
       columns: [], rows: [], rowCount: 0,
+      transaction: rows?.serverStatus == null ? undefined : !!(rows.serverStatus & 1) || !(rows.serverStatus & 2),
       affected: Number(rows?.affectedRows ?? 0),
       info: String(rows?.info ?? ''),
     }
@@ -164,42 +214,17 @@ export async function execQueryOnConn(conn, sql) {
   let columns = (fields || []).map(toColumnMeta)
   try { await enrichComments(conn, columns) } catch { /* 注释获取失败不影响结果展示 */ }
   columns = columns.map(toWireColumn)
-  return { columns, rows: rows || [], rowCount: (rows || []).length, affected: 0, info: '' }
+  return { columns, truncated, rows: rows || [], rowCount: (rows || []).length, affected: 0, info: '' }
 }
 
 /** 单个 WS 会话 = 一条 mysql2 连接（作为 ws 的 connection 处理器使用） */
 export async function handleSession(ws) {
-  /** @type {import('mysql2/promise').Connection | null} */
-  let conn = null
-  let serverVersion = ''
+  let session
   let closed = false
-  let lastOpts = null // 上次成功连接的参数（连接失效自动重连用）
 
   const send = (obj) => {
     if (!closed && ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify(obj))
-    }
-  }
-
-  /** 连接失效时自动重连：只读语句换新连接重试一次（对用户无感）；
-      写语句只重连不重试——无法确认是否已在服务器执行过，让用户显式重发 */
-  async function execOnSession(sql) {
-    if (!conn) throw Object.assign(new Error('尚未连接数据库'), { code: 0 })
-    try {
-      return await execQueryOnConn(conn, sql)
-    } catch (e) {
-      if (!isDeadConnError(e) || !lastOpts) throw e
-      log(`连接已失效（${e.code || e.message}），自动重连…`)
-      try { conn.destroy() } catch { /* noop */ }
-      conn = null
-      const created = await createMysqlConn(lastOpts)
-      conn = created.conn
-      serverVersion = created.serverVersion
-      log(`已重连（server ${serverVersion}）`)
-      if (isReadOnlySql(sql)) {
-        return await execQueryOnConn(conn, sql)
-      }
-      throw Object.assign(new Error('连接已失效，已自动重连成功；写操作无法确认此前是否已执行，请重新执行本条 SQL'), { code: 0 })
     }
   }
 
@@ -219,19 +244,28 @@ export async function handleSession(ws) {
           throw Object.assign(new Error(`目标 ${host} 不在 MYSQL_BRIDGE_ALLOW 白名单中`), { code: 0 })
         }
         log(`连接 ${user}@${host}:${port}${database ? '/' + database : ''}`)
-        lastOpts = { host, port, user, password, database }
-        const created = await createMysqlConn(lastOpts)
-        conn = created.conn
-        serverVersion = created.serverVersion
-        log(`已连接 ${host}:${port}（server ${serverVersion}）`)
-        send({ id, ok: true, data: { serverVersion } })
+        const opts = { host, port, user, password, database, environment: args?.environment, readOnly: args?.readOnly }
+        const created = await createMysqlConn(opts)
+        if (closed) return created.conn.destroy()
+        if (session) { session.closed = session.socketClosed = true; session.conn.destroy() }
+        session = { ...created, database, opts }
+        send({ id, ok: true, data: { serverVersion: created.serverVersion, protocol: 3 } })
         return
       }
 
-      if (op === 'query') {
-        const sql = String(args?.sql ?? '')
-        if (!sql.trim()) throw Object.assign(new Error('SQL 为空'), { code: 0 })
-        send({ id, ok: true, data: await execOnSession(sql) })
+      if (op === 'cancel') {
+        await cancelQuery(session, mysqlDriver)
+        send({ id, ok: true, data: {} })
+        return
+      }
+      if (op === 'query' || op === 'saveRows') {
+        const current = session
+        if (!current) throw new Error('尚未连接数据库，请重新连接')
+        if (op === 'saveRows') assertReadable(current.opts)
+        const data = await enqueue(current, () => op === 'saveRows'
+          ? saveRows(current.conn, args)
+          : querySession(current, String(args?.sql ?? ''), args?.schema, mysqlDriver, args?.maxRows))
+        send({ id, ok: true, data })
         return
       }
 
@@ -243,11 +277,6 @@ export async function handleSession(ws) {
       send({ id, ok: false, error: { code: 0, message: `未知操作 ${op}` } })
     } catch (e) {
       const err = e || {}
-      // mysql2 连接级致命错误：断开底层连接，前端需重连
-      if (err.fatal && conn) {
-        try { conn.destroy() } catch { /* noop */ }
-        conn = null
-      }
       send({
         id,
         ok: false,
@@ -263,9 +292,10 @@ export async function handleSession(ws) {
   function teardown() {
     if (closed) return
     closed = true
-    if (conn) {
-      try { conn.destroy() } catch { /* noop */ }
-      conn = null
+    if (session) {
+      session.closed = session.socketClosed = true
+      session.conn.destroy()
+      session = undefined
     }
     try { ws.close() } catch { /* noop */ }
   }

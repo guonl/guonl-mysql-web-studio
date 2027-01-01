@@ -716,6 +716,7 @@ function projectRows(
       type: src && !aggLabel(c.key) ? src.type : aggLabel(c.key) || 'text',
       nullable: src ? src.nullable !== false : true,
       key: src?.key ?? '',
+      primaryKey: def?.columns.filter(col => col.key === 'PRI').map(col => col.name),
       comment: src?.comment ?? '',
       table: src ? def?.name ?? '' : '',
       schema: src ? schemaName ?? '' : '',

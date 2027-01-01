@@ -10,7 +10,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -30,6 +30,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run regression tests
+        run: npm test
+
       - name: Build renderer
         run: npm run build
 
@@ -38,6 +41,14 @@ jobs:
         env:
           # 无签名证书环境下跳过 macOS 证书自动探测
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Package Web and Chrome
+        if: runner.os == 'Linux'
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          (cd dist && zip -qr "../release/mysql-web-studio-$version-web.zip" .)
+          node scripts/build-ext.mjs
+          (cd dist && zip -qr "../release/mysql-web-studio-$version-chrome.zip" .)
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -50,15 +61,44 @@ jobs:
             release/*.exe
             release/*.AppImage
             release/*.deb
+            release/latest*.yml
+            release/*.blockmap
 
-      - name: Attach to GitHub Release (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          draft: true
-          files: |
-            release/*.dmg
-            release/*.zip
-            release/*.exe
-            release/*.AppImage
-            release/*.deb
+          pattern: desktop-*
+          merge-multiple: true
+          path: release
+      - name: Verify packages and generate checksums
+        working-directory: release
+        run: |
+          version=$(node -p 'require("../package.json").version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          test "$(node -p 'require("../extension/manifest.json").version')" = "$version"
+          for file in *" "*; do
+            if [[ -f "$file" ]]; then mv "$file" "${file// /-}"; fi
+          done
+          for pattern in '*.dmg' '*-arm64.dmg' '*-mac.zip' '*-arm64-mac.zip' '*.exe' '*.AppImage' '*.deb' '*-chrome.zip' '*-web.zip'; do
+            compgen -G "$pattern" >/dev/null
+          done
+          sha256sum * > SHA256SUMS.txt
+      - name: Select release notes (keep tags without notes as drafts)
+        id: notes
+        run: |
+          file="docs/releases/$GITHUB_REF_NAME.md"
+          if [[ -s "$file" ]]; then echo "path=$file" >> "$GITHUB_OUTPUT"; fi
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: MySQL Web Studio ${{ github.ref_name }}
+          draft: ${{ steps.notes.outputs.path == '' }}
+          body_path: ${{ steps.notes.outputs.path }}
+          fail_on_unmatched_files: true
+          files: release/*

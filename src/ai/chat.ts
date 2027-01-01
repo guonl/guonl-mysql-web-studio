@@ -1,3 +1,6 @@
+import { activeCtx } from './prompts'
+import { useStore } from '../core/store'
+import { maskSql } from './diagnostics'
 /* AI 对话发送流程：统一委托给 agent/loop 的 runAgentTurn（M2 起 Agent 循环处理工具调用） */
 import { loadAiSettings, isConfigured } from './settings'
 import { useAiStore } from './store'
@@ -7,7 +10,7 @@ import { runAgentTurn } from './agent/loop'
  * 发送一条用户消息。
  * 未配置模型时打开设置弹窗并返回 false；忙碌中返回 false。
  */
-export async function sendUserMessage(text: string): Promise<boolean> {
+export async function sendUserMessage(text: string, standalone = false): Promise<boolean> {
   const settings = loadAiSettings()
   if (!isConfigured(settings)) {
     const st = useAiStore.getState()
@@ -18,15 +21,26 @@ export async function sendUserMessage(text: string): Promise<boolean> {
   const ai = useAiStore.getState()
   if (ai.busy || ai.streaming) return false
 
-  await runAgentTurn(text)
+  await runAgentTurn(text, standalone)
   return true
 }
 
-/**
- * 结果页签错误态「让 AI 修复」入口：打开面板并携带报错 SQL 与错误信息发送。
- */
+function needsPreview() {
+  const cfg = useStore.getState().connections.find(c => c.id === activeCtx()?.connId)
+  return !cfg || cfg.environment === 'production' || cfg.aiAccess === 'assist'
+}
+
+export function previewSqlRequest(command: string, sql: string) {
+  if (!needsPreview()) return false
+  const prompt = command === '/fix' ? '请分析以下 SQL 可能的报错原因并给出修复建议。原始错误信息已省略，可在发送前补充脱敏后的错误。'
+    : command === '/optimize' ? '请分析以下 SQL 的性能问题并给出优化建议。' : '请逐段解释以下 SQL 的作用。'
+  useAiStore.getState().prepareAnalysis(prompt + '\n' + maskSql(sql))
+  return true
+}
+
 export async function requestAiFix(sql: string, error: string): Promise<void> {
   useAiStore.getState().setOpen(true)
+  if (previewSqlRequest('/fix', sql)) return
   const text = `下面这条 SQL 执行报错了，请分析原因并给出修复后的 SQL：\n\n\`\`\`sql\n${sql}\n\`\`\`\n\n错误信息：\n\n\`\`\`\n${error}\n\`\`\``
   await sendUserMessage(text)
 }
@@ -44,6 +58,11 @@ export async function requestAiReadout(args: {
 }): Promise<void> {
   useAiStore.getState().setOpen(true)
   const { sql, columns, rows, rowCount, truncated } = args
+  if (needsPreview()) {
+    useAiStore.getState().prepareAnalysis(['请分析 SQL 和结果结构，不推测未提供的值。', maskSql(sql),
+      '列名：' + columns.join('、'), '已加载行数：' + rowCount + '（不包含数据样本）'].join('\n'))
+    return
+  }
   const sample = rows
     .map((r) => `| ${r.map((c) => (c == null ? 'NULL' : String(c))).join(' | ')} |`)
     .join('\n')
